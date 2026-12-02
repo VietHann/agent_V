@@ -11,6 +11,15 @@ with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home
         window = gui.Dashboard()
         window.show_all()
         assert window.foreground_visible()
+        window.token.set_text("123:abc")
+        window.owner.set_text("42")
+        window.mode.set_active_id("local")
+        window.connect_telegram()
+        assert window.mode.get_active_id() == "telegram"
+        assert window.run.call_args.args[0] == [gui.SYSTEMCTL, "--user", "restart", "agent-v.service"]
+        window.apply()
+        assert window.run.call_args.args[0] == [gui.SYSTEMCTL, "--user", "restart", "agent-v.service"]
+        window.metric_stack.set_visible_child_name("overview")
         window.window_minimized = True
         assert not window.foreground_visible()
         window.window_minimized = False

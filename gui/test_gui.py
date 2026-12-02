@@ -62,7 +62,7 @@ class LocalDiagnosticsTests(unittest.TestCase):
         self.assertIn("Bị tắt", text)
         self.assertIn("chưa đọc chỉ số", text)
     def test_preview_rejects_installed_service_and_network_actions(self):
-        for command in ("--gpt-login", "--gpt-chat-context", "--gpt-status", "--update", "--check-update", "--mcp-probe", "--mcp-visible", "--local-service", "--gui"):
+        for command in ("--telegram-check", "--telegram-test", "--gpt-login", "--gpt-chat-context", "--gpt-status", "--update", "--check-update", "--mcp-probe", "--mcp-visible", "--local-service", "--gui"):
             self.assertFalse(gui.preview_command_allowed([gui.AGENT, command]))
         self.assertFalse(gui.preview_command_allowed([gui.SYSTEMCTL, "--user", "stop", "agent-v.service"]))
         self.assertFalse(gui.preview_command_allowed(["/usr/bin/xdg-open", "https://example.org"]))

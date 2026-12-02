@@ -46,10 +46,16 @@ async fn run(bot: Bot, owner: i64) {
     let mut retry = 1;
     let mut last_ai = None;
     let mut journal=tasks::Journal::open().ok();
+    let mut last_rejected: Option<std::time::Instant> = None;
+    let mut polling_ready = false;
     loop {
         match bot.updates(offset).await {
             Ok(mut updates) => {
                 retry = 1;
+                if !polling_ready {
+                    eprintln!("Telegram: polling đang hoạt động.");
+                    polling_ready = true;
+                }
                 updates.sort_by_key(|u| u.update_id);
                 for update in updates {
                     if offset.is_some_and(|n| update.update_id < n) {
@@ -60,6 +66,10 @@ async fn run(bot: Bot, owner: i64) {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH)
                         .unwrap_or_default().as_secs();
                     if !authorized(&message, owner, now) {
+                        if last_rejected.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                            eprintln!("Telegram: bỏ qua tin nhắn không đáp ứng xác thực (ID, chat riêng, hoặc thời gian).");
+                            last_rejected = Some(std::time::Instant::now());
+                        }
                         continue;
                     }
                     let Some(text) = message.text else { continue };
@@ -79,13 +89,19 @@ async fn run(bot: Bot, owner: i64) {
                         Ok(_)=>("Yêu cầu không được hỗ trợ hoặc tool bị tắt. Dùng /help.".into(),None,false,Vec::new()),
                         Err(e)=>(e,None,false,Vec::new()),
                     };
-                    let delivered=bot.send(owner,&response,menu).await.is_ok();
+                    eprintln!("Telegram: đã nhận yêu cầu hợp lệ.");
+                    let delivered=match bot.send(owner,&response,menu).await {
+                        Ok(()) => { eprintln!("Telegram: đã gửi phản hồi."); true },
+                        Err(error) => { eprintln!("{}", error.message()); false },
+                    };
                     if !observed.is_empty(){store::observe(&observed,delivered);if delivered{store::transcript(&text,&response,&observed);}}
                     if !delivered{eprintln!("Không gửi được phản hồi Telegram.");}
                     if let (Some(j),Some(id))=(journal.as_mut(),id){j.finish(&id,delivered);}
                 }
             }
-            Err(()) => {
+            Err(error) => {
+                polling_ready = false;
+                eprintln!("{}", error.message());
                 eprintln!("Telegram chưa khả dụng; thử lại sau.");
                 tokio::time::sleep(Duration::from_secs(retry)).await;
                 retry = (retry * 2).min(60);
@@ -98,6 +114,26 @@ async fn run(bot: Bot, owner: i64) {
 async fn main() -> std::process::ExitCode {
     let args:Vec<String>=std::env::args().skip(1).collect();
     let arg = args.first().cloned();
+    if matches!(arg.as_deref(), Some("--telegram-check" | "--telegram-test")) {
+        let fail = |message: &str| { println!("{message}"); std::process::ExitCode::FAILURE };
+        if args.len() != 1 { return fail("Tham số không hợp lệ."); }
+        let Ok(token) = std::env::var("TELEGRAM_BOT_TOKEN") else { return fail("Chưa có Bot Token."); };
+        let Some(owner) = std::env::var("TELEGRAM_OWNER_ID").ok().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0) else { return fail("Telegram User ID không hợp lệ."); };
+        let Ok(bot) = Bot::new(&token) else { return fail("Bot Token không đúng định dạng."); };
+        let (username, webhook) = match bot.probe().await {
+            Ok(info) => info, Err(error) => return fail(error.message()),
+        };
+        if webhook { return fail("Bot đang dùng webhook; polling không hoạt động. Dùng bot riêng hoặc gỡ webhook tại ứng dụng quản lý bot."); }
+        if arg.as_deref() == Some("--telegram-test") {
+            if let Err(error) = bot.send(owner, "Agent V: kiểm tra gửi tin nhắn thành công. Hãy gửi /help để thử nhận và phản hồi.", false).await {
+                return fail(error.message());
+            }
+            println!("Đã gửi tin thử đến tài khoản cấu hình. Hãy gửi /help trong Telegram để kiểm tra polling.");
+        } else {
+            println!("Token hợp lệ: @{username}. Không có webhook. Gửi /start cho bot, sau đó thử gửi tin kiểm tra.");
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
     if arg.as_deref()==Some("--gpt-validate-context"){
         if args.len()!=1{return std::process::ExitCode::FAILURE;}
         return match chatgpt::validate_context_local(){Ok(())=>std::process::ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};

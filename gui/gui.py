@@ -27,7 +27,7 @@ def preview_command_allowed(args):
     if len(args) < 2 or args[0] != AGENT:
         return False
     command = args[1]
-    return not (command.startswith("--gpt-") or command in ("--update", "--check-update", "--local-service", "--gui", "--mcp-probe", "--mcp-visible"))
+    return not (command.startswith(("--gpt-", "--telegram-")) or command in ("--update", "--check-update", "--local-service", "--gui", "--mcp-probe", "--mcp-visible"))
 
 
 def validate(values):
@@ -130,6 +130,18 @@ def summarize_journal(text, errors_only=False):
     categories = {
         "Agent V đang chạy; chế độ giám sát chỉ đọc.": "Service bắt đầu",
         "Telegram chưa khả dụng; thử lại sau.": "Telegram mất kết nối",
+        "Telegram: lỗi mạng hoặc hết thời gian kết nối.": "Telegram lỗi mạng",
+        "Telegram: token không hợp lệ (401).": "Telegram token sai (401)",
+        "Telegram: bị từ chối (403); hãy mở bot và gửi /start.": "Telegram bị từ chối (403)",
+        "Telegram: yêu cầu không hợp lệ (400); kiểm tra User ID và gửi /start.": "Telegram yêu cầu sai (400)",
+        "Telegram: xung đột polling hoặc webhook (409).": "Telegram xung đột polling/webhook (409)",
+        "Telegram: quá nhiều yêu cầu (429).": "Telegram giới hạn yêu cầu (429)",
+        "Telegram: máy chủ tạm thời lỗi.": "Telegram lỗi máy chủ",
+        "Telegram: phản hồi không hợp lệ.": "Telegram phản hồi lỗi",
+        "Telegram: polling đang hoạt động.": "Telegram polling hoạt động",
+        "Telegram: bỏ qua tin nhắn không đáp ứng xác thực (ID, chat riêng, hoặc thời gian).": "Telegram từ chối xác thực",
+        "Telegram: đã nhận yêu cầu hợp lệ.": "Telegram đã nhận tin",
+        "Telegram: đã gửi phản hồi.": "Telegram đã gửi tin",
         "Không gửi được phản hồi Telegram.": "Telegram gửi thất bại",
         "Không đọc được hàng đợi SQLite.": "Lỗi hàng đợi",
         "Không lưu được mẫu tài nguyên.": "Lỗi lưu chỉ số",
@@ -146,7 +158,7 @@ def summarize_journal(text, errors_only=False):
             stamp = int(event["__REALTIME_TIMESTAMP"]) / 1000000
             msg = event.get("MESSAGE")
             category = categories.get(msg, "Sự kiện service (nội dung đã ẩn)") if isinstance(msg, str) else "Sự kiện service (nội dung đã ẩn)"
-            is_error = priority <= 3 or category in ("Telegram mất kết nối", "Telegram gửi thất bại", "Lỗi hàng đợi", "Lỗi lưu chỉ số", "Lỗi cập nhật tác vụ", "Lỗi lưu hội thoại")
+            is_error = priority <= 3 or (category.startswith("Telegram") and category not in ("Telegram polling hoạt động", "Telegram đã nhận tin", "Telegram đã gửi tin")) or category in ("Telegram mất kết nối", "Telegram gửi thất bại", "Lỗi hàng đợi", "Lỗi lưu chỉ số", "Lỗi cập nhật tác vụ", "Lỗi lưu hội thoại")
             if errors_only and not is_error:
                 continue
             rows.append(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp)) + " | " + ("ERROR" if is_error else "INFO") + " | " + category)
@@ -269,7 +281,17 @@ class Dashboard(Gtk.Window):
         outer.set_border_width(16)
         self.add(outer)
         stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
-        sidebar = Gtk.StackSidebar(stack=stack)
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sidebar.set_size_request(180, -1)
+        self.label(sidebar, "THAO TÁC CHÍNH")
+        for key, title in (("overview", "Tổng quan"), ("telegram", "Kết nối Telegram"), ("ai", "Thiết lập AI"), ("assistant", "Trợ lý AI"), ("updates", "Cập nhật")):
+            self.button(sidebar, title, lambda key=key: stack.set_visible_child_name(key))
+        self.label(sidebar, "NÂNG CAO")
+        advanced = Gtk.ComboBoxText()
+        for key, title in (("welcome", "Hướng dẫn"), ("integrations", "Tích hợp"), ("handoff", "Bàn giao công việc"), ("mcp", "MCP"), ("desktop", "Desktop"), ("tasks", "Tác vụ"), ("data", "Dữ liệu & quyền"), ("conversation", "Hội thoại"), ("plugins", "Plugins"), ("preferences", "Giao diện & thông báo"), ("alerts", "Cảnh báo"), ("logs", "Nhật ký"), ("about", "Giới thiệu")):
+            advanced.append(key, title)
+        advanced.connect("changed", lambda widget: stack.set_visible_child_name(widget.get_active_id()) if widget.get_active_id() else None)
+        sidebar.pack_start(advanced, False, False, 0)
         split = Gtk.Box(spacing=16)
         split.pack_start(sidebar, False, False, 0)
         split.pack_start(stack, True, True, 0)
@@ -314,21 +336,25 @@ class Dashboard(Gtk.Window):
         overview.pack_start(self.resource_history, False, False, 0)
         self.service = Gtk.Label(label="Chưa kiểm tra service", xalign=0)
         overview.pack_start(self.service, False, False, 0)
+        self.button(overview, "Thiết lập hoặc sửa kết nối Telegram", lambda: stack.set_visible_child_name("telegram"))
         self.button(overview, "Kiểm tra trạng thái service", self.refresh_service)
         self.mode = Gtk.ComboBoxText()
         self.mode.append("telegram", "Telegram + giám sát cục bộ")
         self.mode.append("local", "Chỉ giám sát cục bộ")
         self.mode.set_active_id("telegram")
         overview.pack_start(self.mode, False, False, 0)
-        self.label(overview, "Chọn chế độ rồi Lưu và áp dụng hoặc Khởi động. Chế độ local không kết nối Telegram.")
+        self.label(overview, "Chọn chế độ và bấm Bắt đầu. Chế độ cục bộ không nhận tin Telegram.")
         if LOCAL_PREVIEW:
             self.label(overview, "Đang thử binary mới với dữ liệu tạm. Service thử do launcher quản lý; không đổi systemd, không GPT/Telegram, không kết nối MCP thật, không cập nhật.")
             self.mode.set_sensitive(False)
-        self.button(overview, "Lưu và áp dụng chế độ service", self.apply)
-        self.button(overview, "Chạy service (không đổi autostart)", lambda: self.start_service(False))
-        self.button(overview, "Dừng service (giữ autostart)", lambda: self.run([SYSTEMCTL, "--user", "stop", "agent-v.service"], done=self.refresh_service))
-        self.button(overview, "Bật tự khởi động và chạy", self.start_service)
-        self.button(overview, "Dừng và tắt tự khởi động", lambda: self.run([SYSTEMCTL, "--user", "disable", "--now", "agent-v.service"], done=self.refresh_service))
+        self.button(overview, "Bắt đầu / áp dụng cấu hình", self.apply)
+        self.button(overview, "Dừng Agent V", lambda: self.run([SYSTEMCTL, "--user", "stop", "agent-v.service"], done=self.refresh_service))
+        service_options = Gtk.Expander(label="Tùy chọn tự khởi động")
+        service_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.button(service_box, "Bật tự khởi động", self.start_service)
+        self.button(service_box, "Dừng và tắt tự khởi động", lambda: self.run([SYSTEMCTL, "--user", "disable", "--now", "agent-v.service"], done=self.refresh_service))
+        service_options.add(service_box)
+        overview.pack_start(service_options, False, False, 0)
 
         welcome = self.page(stack, "welcome", "Thiết lập")
         self.label(welcome, "1. Có thể chọn chế độ chỉ giám sát cục bộ ở Tổng quan, hoặc nhập token và User ID cho Telegram.")
@@ -341,17 +367,26 @@ class Dashboard(Gtk.Window):
         self.button(welcome, "Mở Tích hợp", lambda: stack.set_visible_child_name("integrations"))
 
         settings = self.page(stack, "telegram", "Telegram")
-        self.label(settings, "Cấu hình bot riêng. Token chỉ lưu trên laptop, không hiện trong nhật ký GUI.")
+        self.label(settings, "1. Nhập Bot Token từ BotFather và User ID của chính bạn. Token chỉ lưu trên laptop.")
+        self.label(settings, "Bot Token")
         self.token = Gtk.Entry()
         self.token.set_visibility(False)
         self.token.set_placeholder_text("Bot token")
         settings.pack_start(self.token, False, False, 0)
+        self.label(settings, "Telegram User ID (số, không phải username)")
         self.owner = Gtk.Entry()
         self.owner.set_placeholder_text("Telegram User ID của bạn")
         settings.pack_start(self.owner, False, False, 0)
-        self.button(settings, "Lưu cấu hình", self.save)
-        self.label(settings, "Sau khi lưu, bật service tại Tổng quan. Nếu đang chạy, chọn áp dụng cấu hình.")
-        self.button(settings, "Áp dụng cấu hình cho service đang chạy", self.apply)
+        self.label(settings, "2. Mở bot trong Telegram và gửi /start. Sau đó kết nối Agent V.")
+        self.button(settings, "Kết nối và khởi động Agent V", self.connect_telegram)
+        self.telegram_result = Gtk.Label(label="Chưa xác minh kết nối Telegram.", xalign=0)
+        self.telegram_result.set_line_wrap(True)
+        self.telegram_result.set_selectable(True)
+        settings.pack_start(self.telegram_result, False, False, 0)
+        self.button(settings, "Kiểm tra token và webhook", lambda: self.check_telegram(False))
+        self.button(settings, "Gửi tin nhắn kiểm tra", lambda: self.check_telegram(True))
+        self.label(settings, "3. Nhắn /help hoặc /cpu cho bot. Nếu không phản hồi, mở Nhật ký để xem lỗi polling.")
+        self.button(settings, "Xem nhật ký chẩn đoán", lambda: stack.set_visible_child_name("logs"))
 
         ai = self.page(stack, "ai", "AI Models")
         self.label(ai, "Đăng nhập qua trình duyệt chính thức. Hãy dừng service trước khi quản lý phiên GPT.")
@@ -825,7 +860,7 @@ class Dashboard(Gtk.Window):
             self.gpt_enabled.set_active(values["AGENT_V_GPT"] == "1")
             self.model_entry.set_text(values["AGENT_V_GPT_MODEL"])
             if values["AGENT_V_MODE"] == "telegram" and (not values["TELEGRAM_BOT_TOKEN"] or not values["TELEGRAM_OWNER_ID"]):
-                stack.set_visible_child_name("welcome")
+                stack.set_visible_child_name("telegram")
         except (OSError, ValueError):
             self.config_ok = False
             self.notice.set_text("Không đọc được cấu hình an toàn. Kiểm tra quyền file và định dạng tại máy.")
@@ -1834,7 +1869,37 @@ class Dashboard(Gtk.Window):
 
     def apply(self):
         if self.valid_service_config() and self.save():
-            self.run([SYSTEMCTL, "--user", "try-restart", "agent-v.service"], done=self.refresh_service)
+            self.run([SYSTEMCTL, "--user", "restart", "agent-v.service"], done=self.refresh_service)
+
+    def connect_telegram(self):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("Bản test source không kết nối Telegram.")
+            return
+        self.mode.set_active_id("telegram")
+        if self.valid_service_config() and self.save():
+            self.run([SYSTEMCTL, "--user", "restart", "agent-v.service"], done=self.telegram_started)
+
+    def telegram_started(self):
+        self.refresh_service()
+        self.check_telegram(False)
+
+    def check_telegram(self, send_test):
+        if LOCAL_PREVIEW or self.busy:
+            return
+        values = self.values()
+        try:
+            validate(values)
+            if not values["TELEGRAM_BOT_TOKEN"] or not values["TELEGRAM_OWNER_ID"]:
+                raise ValueError("Nhập Bot Token và User ID trước.")
+        except ValueError as exc:
+            self.telegram_result.set_text(str(exc))
+            return
+        command = "--telegram-test" if send_test else "--telegram-check"
+        env = os.environ.copy()
+        env.update({key: values[key] for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_ID")})
+        self.set_busy(True)
+        self.telegram_result.set_text("Đang kiểm tra Telegram…")
+        threading.Thread(target=self.execute, args=([AGENT, command], self.telegram_result, None, env, command), daemon=True).start()
 
     def refresh_service(self):
         if LOCAL_PREVIEW:
@@ -2039,7 +2104,7 @@ class Dashboard(Gtk.Window):
             result = subprocess.run(args, capture_output=True, text=True, timeout=240 if command == "--gpt-login" else 90, env=env)
             text = result.stdout.strip()
             # Do not show raw stderr: external programs may contain sensitive metadata.
-            if not result.returncode == 0:
+            if result.returncode != 0 and command not in ("--telegram-check", "--telegram-test"):
                 text = "Thao tác chưa thành công. Kiểm tra trạng thái hoặc dùng CLI để chẩn đoán."
             GLib.idle_add(self.finish, result.returncode == 0, text, output, done, command)
         except (OSError, subprocess.TimeoutExpired):

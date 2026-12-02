@@ -4,6 +4,12 @@ Thay đổi đang phát triển nằm trong Unreleased; không phải thông bá
 
 ## [Unreleased]
 
+### Telegram và thiết lập
+- Một nút kết nối lưu cấu hình và khởi động lại service kể cả khi đang dừng.
+- Kiểm tra getMe, webhook và gửi tin thử theo yêu cầu, không hiển thị token hoặc lỗi API thô.
+- Nhật ký nhận/gửi, xác thực và phân loại lỗi HTTP an toàn.
+- Điều hướng thao tác chính và mục nâng cao, giảm nút điều khiển service lặp lại.
+
 ### Added
 - SQLite cục bộ: queue giám sát, delayed jobs, priority, retry, cancellation, lease recovery, quyền tool và lịch sử metadata.
 - GUI quản lý queue, quyền, retention, export JSON và backup SQLite.
