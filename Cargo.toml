@@ -1,6 +1,6 @@
 [package]
 name = "agent-v"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2021"
 description = "Lightweight personal Ubuntu health assistant over Telegram"
 

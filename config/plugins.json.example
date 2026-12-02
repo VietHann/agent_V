@@ -1,0 +1,7 @@
+{
+  "aliases": {
+    "/p_pin": "BATTERY",
+    "/p_may": "STATUS",
+    "/p_nhiet": "TEMP"
+  }
+}

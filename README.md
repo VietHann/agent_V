@@ -1,6 +1,6 @@
 # Agent V
 
-Trợ lý Telegram cá nhân cho Ubuntu, ưu tiên Rust nhẹ, tiếng Việt và bảo mật. **v0.2: trợ lý giám sát chỉ đọc với GPT tùy chọn**, chưa phải công cụ điều khiển desktop hoàn chỉnh.
+Trợ lý Telegram cá nhân cho Ubuntu, ưu tiên Rust nhẹ, tiếng Việt và bảo mật. **v1.0.0: quản lý và giám sát chỉ đọc với GPT tùy chọn**, chưa phải công cụ điều khiển desktop hoàn chỉnh.
 
 ## Hiện có trong mã nguồn
 
@@ -100,3 +100,15 @@ Chỉ chạy tại terminal trên laptop. Kiểm tra GitHub Releases, so sánh v
 ## GUI v0.3.0
 
 Sau khi cài .deb, mở Agent V từ menu ứng dụng GNOME hoặc chạy `agent-v --gui`. GTK3/Python hệ thống chỉ được khởi chạy khi mở GUI; Rust daemon không phụ thuộc GTK runtime khi hoạt động. Dashboard đọc CPU/RAM/pin, điều khiển trạng thái user service cục bộ, lưu cấu hình Telegram và chọn model GPT, đăng nhập qua browser, kiểm tra inference và bản cập nhật. Để quản lý phiên GPT, dừng service trước. GUI không hiển thị raw stderr hay token. Cài cập nhật vẫn thực hiện trong terminal với xác nhận. Các adapter AGY/Codex/MCP chưa được triển khai; trang tích hợp chỉ mô tả trạng thái và liên kết tài liệu. GUI hiện được hỗ trợ qua gói Debian, không phải bản tarball. CI có kiểm tra GTK qua Xvfb, chưa thay thế kiểm thử GNOME/Wayland thực tế.
+
+## v1.0.0 — phạm vi phát hành
+
+- Tool engine: registry đóng, kế hoạch tối đa 3 chỉ số, kiểm tra output GPT trước khi thực thi. Dùng định dạng token CSV đã kiểm tra, không phải Responses API native function calling.
+- Memory: nhắc lại tác vụ giám sát bằng câu "kiểm tra lại" trong 5 phút; chỉ giữ tên tool trong RAM, không lưu hội thoại.
+- Task journal: tối đa 64 bản ghi chỉ chứa ID, tên tool, thời điểm và trạng thái gửi. Tác vụ ngắn chạy tuần tự; không có hủy job dài hoặc chạy coding agent. Bản ghi RUNNING cũ chuyển INTERRUPTED khi daemon khởi động.
+- App integration: phát hiện desktop application từ GNOME và mở bằng thao tác GUI cục bộ. Không có API gửi prompt AGY/Codex, MCP runtime hoặc điều khiển từ xa.
+- Desktop: kiểm tra loại session/desktop cục bộ; không bypass lock screen.
+- Plugin: manifest JSON chỉ chứa alias cho tool có sẵn; không nạp code. Xem docs/V1.md.
+- CLI: `agent-v --tools`, `agent-v --tasks`, `agent-v --plugins`; GUI có trang tương ứng.
+
+Phiên bản 1.0.0 là bản phát hành phạm vi giám sát, chưa được chứng nhận stable trên laptop thật và không hoàn thành mọi mục tiêu điều khiển từ xa ban đầu. Xem checklist nghiệm thu trong docs/V1.md.

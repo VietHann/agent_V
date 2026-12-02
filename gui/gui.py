@@ -11,7 +11,7 @@ import sys
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib
+from gi.repository import Gtk, GLib, Gio
 
 CONFIG = Path.home() / ".config/agent-v/telegram.env"
 KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_ID", "AGENT_V_GPT", "AGENT_V_GPT_MODEL")
@@ -150,9 +150,36 @@ class Dashboard(Gtk.Window):
         ai.pack_start(self.gpt_result, False, False, 0)
 
         integrations = self.page(stack, "integrations", "Tích hợp")
-        self.label(integrations, "Quản lý kết nối hiện có: Telegram và ChatGPT. AGY Lab, Codex và MCP chưa có adapter được xác minh.")
-        self.label(integrations, "Phiên bản này không điều khiển desktop, chạy shell từ xa hoặc gửi file cá nhân.")
+        self.label(integrations, "Ứng dụng desktop được phát hiện qua danh mục GNOME. Mở ứng dụng chỉ từ cửa sổ này; không chạy prompt từ xa.")
+        self.apps = Gtk.ComboBoxText()
+        integrations.pack_start(self.apps, False, False, 0)
+        self.local_apps = []
+        self.button(integrations, "Phát hiện AGY Lab / Antigravity / IDE", self.discover_apps)
+        self.button(integrations, "Mở ứng dụng đã chọn tại máy", self.open_app)
+        self.label(integrations, "Codex CLI và MCP chưa có adapter điều phối; không hỗ trợ gửi prompt từ Telegram.")
         self.button(integrations, "Mở tài liệu tích hợp", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/blob/main/docs/RESEARCH.md"]))
+
+        desktop = self.page(stack, "desktop", "Desktop")
+        self.desktop_info = Gtk.Label(label="Chưa kiểm tra phiên desktop.", xalign=0)
+        desktop.pack_start(self.desktop_info, False, False, 0)
+        self.button(desktop, "Kiểm tra phiên desktop", self.desktop_status)
+        self.label(desktop, "Màn hình khóa và quyền Wayland được giữ nguyên. Không gửi ảnh màn hình hoặc điều khiển chuột/bàn phím từ Telegram.")
+
+        tasks = self.page(stack, "tasks", "Tác vụ")
+        self.task_result = Gtk.Label(label="Lịch sử tối đa 64 tác vụ giám sát; hiển thị 20 tác vụ mới nhất.", xalign=0)
+        self.task_result.set_selectable(True)
+        self.task_result.set_line_wrap(True)
+        tasks.pack_start(self.task_result, False, False, 0)
+        self.button(tasks, "Làm mới lịch sử", lambda: self.run([AGENT, "--tasks"], output=self.task_result))
+
+        plugins = self.page(stack, "plugins", "Plugins")
+        self.tool_result = Gtk.Label(label="Tool registry chỉ đọc", xalign=0)
+        self.tool_result.set_selectable(True)
+        self.tool_result.set_line_wrap(True)
+        plugins.pack_start(self.tool_result, False, False, 0)
+        self.button(plugins, "Danh sách tools", lambda: self.run([AGENT, "--tools"], output=self.tool_result))
+        self.button(plugins, "Danh sách alias plugin", lambda: self.run([AGENT, "--plugins"], output=self.tool_result))
+        self.label(plugins, "Plugin dạng khai báo tại ~/.config/agent-v/plugins.json; chỉ ánh xạ alias đến tool có sẵn, không nạp mã thực thi.")
 
         updates = self.page(stack, "updates", "Cập nhật")
         self.update_result = Gtk.Label(label="Kiểm tra bản phát hành chính thức.", xalign=0)
@@ -172,6 +199,35 @@ class Dashboard(Gtk.Window):
         except (OSError, ValueError):
             self.config_ok = False
             self.notice.set_text("Không đọc được cấu hình an toàn. Kiểm tra quyền file và định dạng tại máy.")
+
+    def discover_apps(self):
+        self.apps.remove_all()
+        self.local_apps = []
+        names = ("agy lab", "agylab", "antigravity", "visual studio code", "codex", "obsidian")
+        for app in Gio.AppInfo.get_all():
+            name = app.get_name()
+            if app.should_show() and any(key in name.casefold() for key in names):
+                self.local_apps.append(app)
+                self.apps.append_text(name)
+        if self.local_apps:
+            self.apps.set_active(0)
+        self.notice.set_text(f"Phát hiện {len(self.local_apps)} ứng dụng desktop tương thích.")
+
+    def open_app(self):
+        index = self.apps.get_active()
+        if index < 0 or index >= len(self.local_apps):
+            self.notice.set_text("Hãy phát hiện và chọn ứng dụng trước.")
+            return
+        try:
+            launched = self.local_apps[index].launch([], None)
+            self.notice.set_text("Đã yêu cầu desktop mở ứng dụng." if launched else "Desktop không mở được ứng dụng.")
+        except GLib.Error:
+            self.notice.set_text("Desktop không mở được ứng dụng.")
+
+    def desktop_status(self):
+        session = os.environ.get("XDG_SESSION_TYPE", "không rõ")
+        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "không rõ")
+        self.desktop_info.set_text(f"Session: {session}\nDesktop: {desktop}\nQuyền: thao tác tại máy")
 
     def page(self, stack, key, title):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)

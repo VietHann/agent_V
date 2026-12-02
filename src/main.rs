@@ -3,6 +3,8 @@ mod chatgpt;
 mod intent;
 mod telegram;
 mod update;
+mod engine;
+mod tasks;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use intent::Intent;
@@ -17,37 +19,26 @@ fn authorized(message: &Message, owner: i64, now: u64) -> bool {
         && now.saturating_sub(message.date) <= 180
 }
 
-async fn reply(text: &str, last_ai: &mut Option<std::time::Instant>) -> String {
-    let mut selected = intent::parse(text);
-    if selected == Intent::Unknown && !text.starts_with('/')
-        && std::env::var("AGENT_V_GPT").as_deref() == Ok("1") {
-        if last_ai.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
-            return "Vui lòng thử lại sau 15 giây.".into();
-        }
-        *last_ai = Some(std::time::Instant::now());
-        match chatgpt::classify(text).await {
-            Ok(i) => selected = i,
-            Err(e) => return format!("GPT: {e}"),
-        }
+async fn resolve(text: &str,last_ai:&mut Option<std::time::Instant>,memory:&engine::Memory,plugins:&engine::Plugins)->Result<Vec<Intent>,String>{
+    if let Some(plan)=memory.recall(text){return Ok(plan);}
+    let i=intent::parse(text);
+    if i!=Intent::Unknown{return Ok(vec![i]);}
+    if let Some(i)=plugins.resolve(text){return Ok(vec![i]);}
+    if !text.starts_with('/') && std::env::var("AGENT_V_GPT").as_deref()==Ok("1"){
+        if last_ai.is_some_and(|t|t.elapsed()<Duration::from_secs(15)){return Err("Vui lòng thử lại sau 15 giây.".into());}
+        *last_ai=Some(std::time::Instant::now());
+        return chatgpt::classify(text).await.map_err(|e|e.to_string());
     }
-    match selected {
-        Intent::Help => intent::HELP.into(),
-        Intent::Status => health::status().await,
-        Intent::Memory => health::memory(),
-        Intent::Cpu => health::cpu().await,
-        Intent::Battery => health::battery(),
-        Intent::Uptime => health::uptime(),
-        Intent::Temperature => health::temperature(),
-        Intent::Load => health::load(),
-        Intent::Swap => health::swap(),
-        Intent::Unknown => "Chưa hỗ trợ yêu cầu này. Dùng /help để xem chức năng.".into(),
-    }
+    Ok(Vec::new())
 }
 
 async fn run(bot: Bot, owner: i64) {
     let mut offset = None;
     let mut retry = 1;
     let mut last_ai = None;
+    let mut memory=engine::Memory::default();
+    let plugins=engine::plugins().unwrap_or_else(|_|{eprintln!("Manifest plugin không hợp lệ; bỏ qua plugin.");engine::Plugins::default()});
+    let mut journal=tasks::Journal::open().ok();
     loop {
         match bot.updates(offset).await {
             Ok(mut updates) => {
@@ -66,10 +57,20 @@ async fn run(bot: Bot, owner: i64) {
                     }
                     let Some(text) = message.text else { continue };
                     if text.len() > 2048 { continue; }
-                    let response = reply(&text, &mut last_ai).await;
-                    if bot.send(owner, &response, intent::parse(&text) == Intent::Help).await.is_err() {
-                        eprintln!("Không gửi được phản hồi Telegram.");
-                    }
+                    let plan=resolve(&text,&mut last_ai,&memory,&plugins).await;
+                    let (response,id,menu)=match plan{
+                        Ok(plan) if !plan.is_empty()=>{
+                            let id=journal.as_mut().map(|j|j.start(&plan));
+                            let response=engine::execute(&plan).await;
+                            memory.remember(&plan);
+                            (response,id,plan==vec![Intent::Help])
+                        }
+                        Ok(_)=>("Chưa hỗ trợ yêu cầu này. Dùng /help.".into(),None,false),
+                        Err(e)=>(e,None,false),
+                    };
+                    let delivered=bot.send(owner,&response,menu).await.is_ok();
+                    if !delivered{eprintln!("Không gửi được phản hồi Telegram.");}
+                    if let (Some(j),Some(id))=(journal.as_mut(),id){j.finish(&id,delivered);}
                 }
             }
             Err(()) => {
@@ -105,6 +106,15 @@ async fn main() -> std::process::ExitCode {
             eprintln!("Không mở được GUI. Hãy cài gói Debian Agent V.");
             std::process::ExitCode::FAILURE
         };
+    }
+    if arg.as_deref()==Some("--tools"){
+        println!("{}",engine::catalog());return std::process::ExitCode::SUCCESS;
+    }
+    if arg.as_deref()==Some("--plugins"){
+        return match engine::plugins(){Ok(p)=>{println!("{}",p.list());std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
+    }
+    if arg.as_deref()==Some("--tasks"){
+        return match tasks::list(){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
     }
     if arg.as_deref() == Some("--version") {
         println!("agent-v {}", env!("CARGO_PKG_VERSION"));

@@ -1,9 +1,9 @@
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intent {
     Help, Status, Memory, Cpu, Battery, Uptime, Temperature, Load, Swap, Unknown,
 }
 
-pub const HELP: &str = "Agent V — giám sát laptop\n/status — Tổng quan\n/ram — RAM\n/cpu — CPU\n/battery — Pin\n/uptime — Thời gian hoạt động\n/temp — Nhiệt độ CPU\n/load — Tải hệ thống\n/swap — Bộ nhớ swap\n/help — Trợ giúp\nCó thể nhắn: kiểm tra máy, máy còn bao nhiêu pin, kiểm tra ram.";
+pub const HELP: &str = "Agent V — giám sát laptop\n/status — Tổng quan\n/ram — RAM\n/cpu — CPU\n/battery — Pin\n/uptime — Thời gian hoạt động\n/temp — Nhiệt độ CPU\n/load — Tải hệ thống\n/swap — Bộ nhớ swap\n/help — Trợ giúp\nCó thể dùng: kiểm tra lại (trong 5 phút), hoặc nhắn: kiểm tra máy, máy còn bao nhiêu pin, kiểm tra ram.";
 
 pub fn parse(text: &str) -> Intent {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
