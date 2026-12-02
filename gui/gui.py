@@ -256,7 +256,8 @@ class Dashboard(Gtk.Window):
         self.button(integrations, "Quét lại ứng dụng và CLI", self.scan_integrations)
         self.button(integrations, "Kiểm tra phiên bản / khả năng tích hợp", self.refresh_integration_metadata)
         self.integration_auto = Gtk.CheckButton(label="Tự cập nhật nhận diện khi mở trang Tích hợp")
-        self.integration_auto.set_active(True)
+        self.integration_auto.set_active(self.ui_preferences.get("integration_auto", True) is True)
+        self.integration_auto.connect("toggled", self.save_integration_preference)
         integrations.pack_start(self.integration_auto, False, False, 0)
         self.app_monitor = Gio.AppInfoMonitor.get()
         self.app_monitor.connect("changed", self.on_apps_changed)
@@ -280,7 +281,7 @@ class Dashboard(Gtk.Window):
         self.button(integrations, "Xóa lịch sử workspace", self.clear_recent_workspaces)
         self.button(integrations, "Mở workspace bằng ứng dụng desktop đã chọn", self.open_selected_workspace)
         self.refresh_recent_workspaces()
-        self.label(integrations, "Codex CLI chưa có adapter điều phối. MCP chỉ đọc metadata từ trang MCP, không gọi tool hoặc gửi prompt từ Telegram.")
+        self.label(integrations, "Trạng thái native chỉ khớp executable trực tiếp, không phát hiện đầy đủ CLI chạy qua Node hoặc script. MCP chỉ đọc metadata; chưa điều phối coding agent.")
         self.button(integrations, "Mở tài liệu tích hợp", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/blob/main/docs/RESEARCH.md"]))
 
         mcp = self.page(stack, "mcp", "MCP")
@@ -439,13 +440,18 @@ class Dashboard(Gtk.Window):
             self.theme.append_text(label)
         self.theme.set_active(0)
         self.system_dark = Gtk.Settings.get_default().get_property("gtk-application-prefer-dark-theme")
+        saved_theme = self.ui_preferences.get("theme", 0)
+        if type(saved_theme) is int and saved_theme in (0, 1, 2):
+            self.theme.set_active(saved_theme)
+            Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", self.system_dark if saved_theme == 0 else saved_theme == 2)
         self.theme.connect("changed", self.change_theme)
         preferences.pack_start(self.theme, False, False, 0)
         self.notify_enabled = Gtk.CheckButton(label="Thông báo tác vụ hoàn thành / thất bại khi GUI đang mở")
-        self.notify_enabled.set_active(False)
+        self.notify_enabled.set_active(self.ui_preferences.get("notifications") is True)
+        self.notify_enabled.connect("toggled", self.save_notification_preference)
         preferences.pack_start(self.notify_enabled, False, False, 0)
         self.button(preferences, "Thử thông báo desktop", lambda: self.notify_local("Agent V", "Thông báo thử nghiệm tại máy."))
-        self.label(preferences, "Thiết lập giao diện và thông báo áp dụng trong phiên GUI này. Không gửi thông báo qua Telegram.")
+        self.label(preferences, "Thiết lập giao diện và thông báo được lưu cục bộ. Chỉ thông báo khi GUI đang mở. Không gửi thông báo qua Telegram.")
 
         logs = self.page(stack, "logs", "Nhật ký")
         self.log_text = Gtk.Label(label="Chưa có thao tác trong phiên GUI.", xalign=0)
@@ -503,6 +509,13 @@ class Dashboard(Gtk.Window):
     def change_theme(self, widget):
         value = widget.get_active()
         Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", self.system_dark if value == 0 else value == 2)
+        self.ui_preferences["theme"] = value
+        self.persist_ui()
+
+    def save_notification_preference(self, widget):
+        self.ui_preferences["notifications"] = widget.get_active()
+        self.event_seen = None
+        self.persist_ui()
 
     def draw_resources(self, widget, cr):
         w, h = widget.get_allocated_width(), widget.get_allocated_height()
@@ -565,7 +578,8 @@ class Dashboard(Gtk.Window):
             self.app_detail.set_text("Chưa chọn ứng dụng.")
             return
         app = self.local_apps[index]
-        self.app_detail.set_text(app.get_display_name() + " | Desktop ID: " + (app.get_id() or "không rõ") + "\n" + (app.get_description() or "Không có mô tả")[:250] + "\nChỉ hỗ trợ mở ứng dụng tại máy; chưa xác minh API điều phối.")
+        support = "file" if app.supports_files() else ("URI" if app.supports_uris() else "không khai báo")
+        self.app_detail.set_text(app.get_display_name() + " | Desktop ID: " + (app.get_id() or "không rõ") + "\n" + (app.get_description() or "Không có mô tả")[:250] + "\nWorkspace: " + support + " | Chưa xác minh API điều phối.")
 
     def refresh_queue(self):
         if self.closing or self.queue_poll_busy:
@@ -637,15 +651,21 @@ class Dashboard(Gtk.Window):
             self.refresh_integration_metadata()
 
     def refresh_integration_metadata(self):
-        if self.closing:
+        if self.closing or self.integration_poll_busy:
             return
+        self.integration_poll_busy = True
         def worker():
             try:
                 rows = json.loads(subprocess.check_output([AGENT, "--integration-info"], text=True, timeout=5, stderr=subprocess.DEVNULL))
                 lines = []
                 for row in rows:
                     if row["detected"]:
-                        lines.append(row["label"] + " | " + (row["version"] or "chưa xác định version") + " | mới nhận diện, chưa kết nối")
+                        source = {"npm_metadata": "npm", "deb_metadata": "Debian"}.get(row.get("version_source"), "chưa rõ")
+                        candidates = row.get("candidates", [])
+                        running = row.get("running_native", 0)
+                        lines.append(row["label"] + " | " + (row["version"] or "chưa xác định version") + " (" + source + ") | " + str(len(candidates)) + " bản cài | native: " + str(running))
+                        if len(candidates) > 1:
+                            lines.append("  " + ", ".join(item["source"] + ": " + (item["version"] or "N/A") for item in candidates))
                     else:
                         lines.append(row["label"] + " | chưa phát hiện")
                 GLib.idle_add(self.show_integration_metadata, "\n".join(lines))
@@ -654,6 +674,7 @@ class Dashboard(Gtk.Window):
         threading.Thread(target=worker, daemon=True).start()
 
     def show_integration_metadata(self, text):
+        self.integration_poll_busy = False
         if not self.closing:
             self.integration_metadata.set_text(text)
         return False
@@ -861,6 +882,10 @@ class Dashboard(Gtk.Window):
             self.refresh_service()
         elif page == "integrations" and not self.busy:
             self.refresh_integration_metadata()
+
+    def save_integration_preference(self, widget):
+        self.ui_preferences["integration_auto"] = widget.get_active()
+        self.persist_ui()
 
     def poll_integrations(self):
         if self.closing:
