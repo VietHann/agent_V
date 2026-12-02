@@ -112,3 +112,7 @@ Sau khi cài .deb, mở Agent V từ menu ứng dụng GNOME hoặc chạy `agen
 - CLI: `agent-v --tools`, `agent-v --tasks`, `agent-v --plugins`; GUI có trang tương ứng.
 
 Phiên bản 1.0.0 là bản phát hành phạm vi giám sát, chưa được chứng nhận stable trên laptop thật và không hoàn thành mọi mục tiêu điều khiển từ xa ban đầu. Xem checklist nghiệm thu trong docs/V1.md.
+
+## Tự nhận diện ứng dụng (v1.0.1)
+
+`agent-v --integrations` tự quét PATH, ~/.local/bin, ~/.cargo/bin, ~/.npm-global/bin, ~/bin, /usr/local/bin, /usr/bin, /snap/bin và các bản Node trong ~/.nvm/versions/node. Không thực thi binary được phát hiện và không gửi đường dẫn sang Telegram/GPT. GUI tự quét khi mở và có nút quét lại. AGY CLI, AGY Lab và Codex CLI được phân biệt. Phát hiện đường dẫn không có nghĩa đã kết nối API hoặc xác minh version/capability. CLI và GUI vẫn không có adapter gửi prompt từ xa.

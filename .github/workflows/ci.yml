@@ -46,6 +46,7 @@ jobs:
           sh -n scripts/package-deb.sh
           target/release/agent-v --version
           target/release/agent-v --tools
+          target/release/agent-v --integrations
           HOME="$(mktemp -d)" target/release/agent-v --tasks
           HOME="$(mktemp -d)" target/release/agent-v --plugins
       - name: Package

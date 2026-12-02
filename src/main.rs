@@ -5,6 +5,7 @@ mod telegram;
 mod update;
 mod engine;
 mod tasks;
+mod discovery;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use intent::Intent;
@@ -106,6 +107,9 @@ async fn main() -> std::process::ExitCode {
             eprintln!("Không mở được GUI. Hãy cài gói Debian Agent V.");
             std::process::ExitCode::FAILURE
         };
+    }
+    if arg.as_deref()==Some("--integrations"){
+        println!("{}",discovery::report());return std::process::ExitCode::SUCCESS;
     }
     if arg.as_deref()==Some("--tools"){
         println!("{}",engine::catalog());return std::process::ExitCode::SUCCESS;

@@ -150,11 +150,15 @@ class Dashboard(Gtk.Window):
         ai.pack_start(self.gpt_result, False, False, 0)
 
         integrations = self.page(stack, "integrations", "Tích hợp")
-        self.label(integrations, "Ứng dụng desktop được phát hiện qua danh mục GNOME. Mở ứng dụng chỉ từ cửa sổ này; không chạy prompt từ xa.")
+        self.label(integrations, "Tự phát hiện CLI trong PATH, thư mục người dùng và NVM. Desktop apps lấy từ danh mục GNOME.")
+        self.detected_cli = Gtk.Label(label="Đang chờ kiểm tra ứng dụng…", xalign=0)
+        self.detected_cli.set_selectable(True)
+        self.detected_cli.set_line_wrap(True)
+        integrations.pack_start(self.detected_cli, False, False, 0)
+        self.button(integrations, "Quét lại ứng dụng và CLI", self.scan_integrations)
         self.apps = Gtk.ComboBoxText()
         integrations.pack_start(self.apps, False, False, 0)
         self.local_apps = []
-        self.button(integrations, "Phát hiện AGY Lab / Antigravity / IDE", self.discover_apps)
         self.button(integrations, "Mở ứng dụng đã chọn tại máy", self.open_app)
         self.label(integrations, "Codex CLI và MCP chưa có adapter điều phối; không hỗ trợ gửi prompt từ Telegram.")
         self.button(integrations, "Mở tài liệu tích hợp", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/blob/main/docs/RESEARCH.md"]))
@@ -200,10 +204,14 @@ class Dashboard(Gtk.Window):
             self.config_ok = False
             self.notice.set_text("Không đọc được cấu hình an toàn. Kiểm tra quyền file và định dạng tại máy.")
 
+    def scan_integrations(self):
+        self.discover_apps()
+        self.run([AGENT, "--integrations"], output=self.detected_cli)
+
     def discover_apps(self):
         self.apps.remove_all()
         self.local_apps = []
-        names = ("agy lab", "agylab", "antigravity", "visual studio code", "codex", "obsidian")
+        names = ("agy lab", "agy-lab", "agylab", "antigravity", "visual studio code", "codex", "obsidian")
         for app in Gio.AppInfo.get_all():
             name = app.get_name()
             if app.should_show() and any(key in name.casefold() for key in names):
@@ -367,4 +375,6 @@ if __name__ == "__main__":
     window.show_all()
     if "--smoke-test" in sys.argv:
         GLib.timeout_add(300, lambda: (Gtk.main_quit(), False)[1])
+    else:
+        GLib.idle_add(lambda: (window.scan_integrations(), False)[1])
     Gtk.main()
