@@ -1,0 +1,38 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("agent_v_gui", Path(__file__).with_name("gui.py"))
+gui = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gui)
+
+class LocalDiagnosticsTests(unittest.TestCase):
+    def test_journal_redacts_unknown_messages_and_filters_errors(self):
+        def event(message, priority):
+            return json.dumps({"MESSAGE": message, "PRIORITY": str(priority), "__REALTIME_TIMESTAMP": "1800000000000000"})
+        data = "\n".join([event("secret=should-not-appear", 3), event("Agent V đang chạy; chế độ giám sát chỉ đọc.", 6), event("Telegram chưa khả dụng; thử lại sau.", 6), "bad json"])
+        result = gui.summarize_journal(data)
+        self.assertNotIn("should-not-appear", result)
+        self.assertIn("Service bắt đầu", result)
+        self.assertIn("Telegram mất kết nối", result)
+        errors = gui.summarize_journal(data, True)
+        self.assertNotIn("Service bắt đầu", errors)
+        self.assertIn("Telegram mất kết nối", errors)
+    def test_export_is_private(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            p = Path(gui.export_diagnostics("fixture"))
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(p.parent.stat().st_mode & 0o777, 0o700)
+            self.assertIn("fixture", p.read_text())
+    def test_ui_preferences_roundtrip(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            self.assertEqual(gui.load_ui_preferences(), {})
+            gui.save_ui_preferences({"theme": 2, "notifications": True})
+            self.assertEqual(gui.load_ui_preferences(), {"theme": 2, "notifications": True})
+
+if __name__ == "__main__":
+    unittest.main()

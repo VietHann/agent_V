@@ -114,6 +114,57 @@ def save_ui_preferences(value):
             os.unlink(name)
 
 
+# Only summarize fixed service journal entries. Never display raw MESSAGE or credentials.
+def summarize_journal(text, errors_only=False):
+    categories = {
+        "Agent V đang chạy; chế độ giám sát chỉ đọc.": "Service bắt đầu",
+        "Telegram chưa khả dụng; thử lại sau.": "Telegram mất kết nối",
+        "Không gửi được phản hồi Telegram.": "Telegram gửi thất bại",
+        "Không đọc được hàng đợi SQLite.": "Lỗi hàng đợi",
+        "Không lưu được mẫu tài nguyên.": "Lỗi lưu chỉ số",
+        "Không cập nhật được tác vụ SQLite.": "Lỗi cập nhật tác vụ",
+        "Không lưu được hội thoại cục bộ.": "Lỗi lưu hội thoại",
+    }
+    rows = []
+    for line in text.splitlines()[-100:]:
+        try:
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                continue
+            priority = int(event.get("PRIORITY", 6))
+            stamp = int(event["__REALTIME_TIMESTAMP"]) / 1000000
+            msg = event.get("MESSAGE")
+            category = categories.get(msg, "Sự kiện service (nội dung đã ẩn)") if isinstance(msg, str) else "Sự kiện service (nội dung đã ẩn)"
+            is_error = priority <= 3 or category in ("Telegram mất kết nối", "Telegram gửi thất bại", "Lỗi hàng đợi", "Lỗi lưu chỉ số", "Lỗi cập nhật tác vụ", "Lỗi lưu hội thoại")
+            if errors_only and not is_error:
+                continue
+            rows.append(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp)) + " | " + ("ERROR" if is_error else "INFO") + " | " + category)
+        except (ValueError, TypeError, KeyError, OverflowError, OSError):
+            continue
+    return "\n".join(rows) or "Không có sự kiện phù hợp."
+
+
+def service_journal(errors_only=False):
+    result = subprocess.run(["/usr/bin/journalctl", "--user", "--unit=agent-v.service", "--lines=100", "--output=json", "--output-fields=PRIORITY,MESSAGE,__REALTIME_TIMESTAMP", "--no-pager"], capture_output=True, text=True, errors="replace", timeout=8)
+    if result.returncode != 0 or len(result.stdout) > 2 * 1024 * 1024:
+        raise OSError("Journal unavailable")
+    return summarize_journal(result.stdout, errors_only)
+
+
+def export_diagnostics(text):
+    directory = Path.home() / ".local/state/agent-v"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise OSError("Unsafe diagnostics directory")
+    fd, name = tempfile.mkstemp(prefix="diagnostics-", suffix=".txt", dir=directory)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        output.write("Agent V — nhật ký chẩn đoán đã lọc\n")
+        output.write(text[:32768])
+        output.write("\n")
+    return name
+
+
 class Dashboard(Gtk.Window):
     def __init__(self):
         super().__init__(title="Agent V — Trung tâm quản lý")
@@ -124,6 +175,11 @@ class Dashboard(Gtk.Window):
         self.model_names = set()
         self.config_ok = True
         self.closing = False
+        self.tray_icon = None
+        self.tray_menu = None
+        self.hidden_to_tray = False
+        self.journal_busy = False
+        self.connect('delete-event', self.on_window_delete)
         self.event_busy = False
         self.event_seen = None
         self.local_log = deque(maxlen=100)
@@ -312,6 +368,14 @@ class Dashboard(Gtk.Window):
         desktop.pack_start(self.desktop_info, False, False, 0)
         self.button(desktop, "Kiểm tra phiên desktop", self.desktop_status)
         self.label(desktop, "Màn hình khóa và quyền Wayland được giữ nguyên. Không gửi ảnh màn hình hoặc điều khiển chuột/bàn phím từ Telegram.")
+        self.portal_result = Gtk.Label(label="Chưa kiểm tra dịch vụ desktop.", xalign=0)
+        self.portal_result.set_line_wrap(True)
+        desktop.pack_start(self.portal_result, False, False, 0)
+        self.button(desktop, "Kiểm tra dịch vụ portal và thông báo", self.check_desktop_services)
+        self.button(desktop, "Thu nhỏ cửa sổ Agent V", self.iconify)
+        self.button(desktop, "Phóng to cửa sổ Agent V", self.maximize)
+        self.button(desktop, "Khôi phục kích thước cửa sổ", self.unmaximize)
+        self.label(desktop, "Chỉ quản lý cửa sổ Agent V. Kiểm tra portal không cấp quyền chụp màn hình hay điều khiển ứng dụng khác.")
 
         tasks = self.page(stack, "tasks", "Tác vụ")
         self.task_result = Gtk.Label(label="Lịch sử tối đa 64 tác vụ giám sát; hiển thị 20 tác vụ mới nhất.", xalign=0)
@@ -454,6 +518,15 @@ class Dashboard(Gtk.Window):
         self.notify_enabled.set_active(self.ui_preferences.get("notifications") is True)
         self.notify_enabled.connect("toggled", self.save_notification_preference)
         preferences.pack_start(self.notify_enabled, False, False, 0)
+        self.tray_enabled = Gtk.CheckButton(label="Bật biểu tượng System Tray (nếu desktop hỗ trợ)")
+        preferences.pack_start(self.tray_enabled, False, False, 0)
+        self.tray_enabled.connect("toggled", self.toggle_tray)
+        self.tray_close = Gtk.CheckButton(label="Đóng cửa sổ để thu về tray")
+        preferences.pack_start(self.tray_close, False, False, 0)
+        self.tray_close.set_sensitive(False)
+        self.tray_status = Gtk.Label(label="Tray đang tắt. GNOME có thể không hỗ trợ GTK tray.", xalign=0)
+        self.tray_status.set_line_wrap(True)
+        preferences.pack_start(self.tray_status, False, False, 0)
         self.button(preferences, "Thử thông báo desktop", lambda: self.notify_local("Agent V", "Thông báo thử nghiệm tại máy."))
         self.label(preferences, "Thiết lập giao diện và thông báo được lưu cục bộ. Chỉ thông báo khi GUI đang mở. Không gửi thông báo qua Telegram.")
 
@@ -489,6 +562,13 @@ class Dashboard(Gtk.Window):
         logs.pack_start(self.log_text, False, False, 0)
         self.button(logs, "Làm mới nhật ký thao tác", self.show_log)
         self.button(logs, "Xóa nhật ký phiên GUI", self.clear_log)
+        self.service_log = Gtk.Label(label="Nhật ký service đã lọc; không hiển thị nội dung thô.", xalign=0)
+        self.service_log.set_line_wrap(True)
+        self.service_log.set_selectable(True)
+        logs.pack_start(self.service_log, False, False, 0)
+        self.button(logs, "Xem 100 sự kiện service gần nhất", lambda: self.read_service_log(False, False))
+        self.button(logs, "Chỉ xem sự kiện lỗi", lambda: self.read_service_log(True, False))
+        self.button(logs, "Xuất chẩn đoán đã lọc tại máy", lambda: self.read_service_log(False, True))
 
         updates = self.page(stack, "updates", "Cập nhật")
         self.update_result = Gtk.Label(label="Kiểm tra bản phát hành chính thức.", xalign=0)
@@ -496,7 +576,8 @@ class Dashboard(Gtk.Window):
         updates.pack_start(self.update_result, False, False, 0)
         self.button(updates, "Kiểm tra phiên bản", lambda: self.run([AGENT, "--version"], output=self.update_result))
         self.button(updates, "Kiểm tra cập nhật", lambda: self.run([AGENT, "--check-update"], output=self.update_result))
-        self.label(updates, "Cài bản mới từ Terminal: agent-v --update. Cần xác nhận cục bộ.")
+        self.label(updates, "Cài bản phát hành chính thức trong Terminal; xác nhận tải và apt tại máy, không tự nâng quyền.")
+        self.button(updates, "Mở trình cập nhật trong Terminal", self.open_update_terminal)
         self.button(updates, "Mở trang Releases", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/releases"]))
 
         about = self.page(stack, "about", "Giới thiệu")
@@ -522,8 +603,119 @@ class Dashboard(Gtk.Window):
             self.config_ok = False
             self.notice.set_text("Không đọc được cấu hình an toàn. Kiểm tra quyền file và định dạng tại máy.")
 
+    def toggle_tray(self, widget):
+        if widget.get_active():
+            self.tray_icon = Gtk.StatusIcon.new_from_icon_name("agent-v")
+            self.tray_icon.set_tooltip_text("Agent V — Trung tâm quản lý")
+            self.tray_icon.connect("activate", lambda *_: self.restore_from_tray())
+            self.tray_icon.connect("popup-menu", self.show_tray_menu)
+            self.tray_icon.connect("notify::embedded", self.tray_embedding_changed)
+            self.tray_icon.set_visible(True)
+            self.tray_embedding_changed(self.tray_icon, None)
+        else:
+            self.restore_from_tray()
+            if self.tray_icon is not None:
+                self.tray_icon.set_visible(False)
+                self.tray_icon = None
+            self.tray_close.set_active(False)
+            self.tray_close.set_sensitive(False)
+            self.tray_status.set_text("Tray đang tắt.")
+
+    def tray_embedding_changed(self, icon, _param):
+        if self.closing or icon is not self.tray_icon:
+            return
+        embedded = icon.is_embedded()
+        self.tray_close.set_sensitive(embedded)
+        self.tray_status.set_text("Tray đã kết nối desktop." if embedded else "Desktop chưa hỗ trợ tray này; đóng cửa sổ sẽ thoát GUI bình thường.")
+        if not embedded:
+            self.tray_close.set_active(False)
+            if self.hidden_to_tray:
+                self.restore_from_tray()
+
+    def restore_from_tray(self):
+        self.hidden_to_tray = False
+        self.show()
+        self.deiconify()
+        self.present()
+
+    def on_window_delete(self, *_):
+        if self.tray_icon is not None and self.tray_icon.is_embedded() and self.tray_close.get_active():
+            self.hidden_to_tray = True
+            self.hide()
+            return True
+        return False
+
+    def show_tray_menu(self, _icon, button, event_time):
+        menu = Gtk.Menu()
+        for title, callback in (("Mở Agent V", self.restore_from_tray), ("Xem Tổng quan", self.tray_overview), ("Thoát GUI", self.destroy)):
+            item = Gtk.MenuItem(label=title)
+            item.connect("activate", lambda _item, fn=callback: fn())
+            menu.append(item)
+        menu.show_all()
+        self.tray_menu = menu
+        menu.popup(None, None, None, None, button, event_time)
+
+    def tray_overview(self):
+        self.restore_from_tray()
+        self.metric_stack.set_visible_child_name("overview")
+
+    def check_desktop_services(self):
+        if self.busy:
+            return
+        self.set_busy(True)
+        def worker():
+            try:
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                lines = []
+                for name, label in (("org.freedesktop.portal.Desktop", "Desktop Portal"), ("org.freedesktop.Notifications", "Thông báo desktop")):
+                    result = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", (name,)), GLib.VariantType.new("(b)"), Gio.DBusCallFlags.NONE, 3000, None)
+                    lines.append(label + ": " + ("đang có service" if result.unpack()[0] else "chưa có service hoạt động"))
+                GLib.idle_add(self.finish, True, "\n".join(lines) + "\nKhông yêu cầu hay thay đổi quyền.", self.portal_result, None, None)
+            except GLib.Error:
+                GLib.idle_add(self.finish, False, "Không đọc được session D-Bus.", self.portal_result, None, None)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def read_service_log(self, errors_only, export):
+        if self.journal_busy or self.closing:
+            return
+        self.journal_busy = True
+        def worker():
+            try:
+                text = service_journal(errors_only)
+                if export:
+                    path = export_diagnostics(text)
+                    text = "Đã xuất bản chẩn đoán đã lọc: " + path
+            except (OSError, subprocess.SubprocessError):
+                text = "Không đọc hoặc xuất được nhật ký service."
+            GLib.idle_add(self.receive_service_log, text)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def receive_service_log(self, text):
+        self.journal_busy = False
+        if not self.closing:
+            self.service_log.set_text(text)
+        return False
+
+    def open_update_terminal(self):
+        terminal = "/usr/bin/gnome-terminal"
+        if not os.path.isfile(terminal) or not os.access(terminal, os.X_OK):
+            self.update_result.set_text("Không có GNOME Terminal. Chạy agent-v --update trong Terminal tại máy.")
+            return
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Mở Terminal để kiểm tra và cài bản cập nhật chính thức? Bạn vẫn cần xác nhận trực tiếp trong Terminal.")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            try:
+                subprocess.Popen([terminal, "--", AGENT, "--update"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                self.update_result.set_text("Đã yêu cầu mở trình cập nhật trong Terminal. Chưa xác nhận cài thành công.")
+            except OSError:
+                self.update_result.set_text("Không mở được Terminal.")
+
     def shutdown_local(self, *_):
         self.closing = True
+        if self.tray_icon is not None:
+            self.tray_icon.set_visible(False)
+            self.tray_icon = None
         if self.monitor_timer is not None:
             GLib.source_remove(self.monitor_timer)
         if self.queue_timer is not None:
@@ -635,7 +827,7 @@ class Dashboard(Gtk.Window):
     def poll_queue(self):
         if self.closing:
             return False
-        if self.queue_auto.get_active() and self.metric_stack.get_visible_child_name() == "tasks":
+        if not self.hidden_to_tray and self.queue_auto.get_active() and self.metric_stack.get_visible_child_name() == "tasks":
             self.refresh_queue()
         return True
 
@@ -760,7 +952,7 @@ class Dashboard(Gtk.Window):
         return False
 
     def refresh_metrics(self):
-        if self.metric_busy or not self.live.get_active() or self.metric_stack.get_visible_child_name() != "overview":
+        if self.hidden_to_tray or self.metric_busy or not self.live.get_active() or self.metric_stack.get_visible_child_name() != "overview":
             return True
         self.metric_busy = True
         def worker():
@@ -974,7 +1166,7 @@ class Dashboard(Gtk.Window):
     def poll_integrations(self):
         if self.closing:
             return False
-        if self.integration_auto.get_active() and self.metric_stack.get_visible_child_name() == "integrations" and not self.busy:
+        if not self.hidden_to_tray and self.integration_auto.get_active() and self.metric_stack.get_visible_child_name() == "integrations" and not self.busy:
             self.refresh_integration_metadata()
         return True
 
@@ -1097,7 +1289,7 @@ class Dashboard(Gtk.Window):
     def poll_service(self):
         if self.closing:
             return False
-        if self.metric_stack.get_visible_child_name() == "overview":
+        if not self.hidden_to_tray and self.metric_stack.get_visible_child_name() == "overview":
             self.refresh_service()
         return True
 
