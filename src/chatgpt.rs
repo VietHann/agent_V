@@ -385,6 +385,14 @@ pub async fn classify(text: &str) -> Result<Vec<Intent>> {
     let http=client()?; let p=ready(&http,&directory()?).await?;
     infer(&http,&p,&model,text).await
 }
+pub fn profile_status()->Result<String>{
+    let dir=directory()?;
+    let path=dir.join("profile.json");
+    if !path.exists(){return Ok("Chưa đăng nhập GPT".into());}
+    let profile=load(&dir)?;
+    if !allowed_scope(&profile.scope){return Err("Phiên GPT không có scope cần thiết.");}
+    Ok(format!("Đã lưu phiên GPT cục bộ | {} | Chưa xác minh kết nối mạng",if profile.expires_at>now().saturating_add(120){"Token còn hạn"}else{"Cần làm mới token"}))
+}
 pub async fn local_command(command: &str) -> Result<()> {
     let http=client()?; let dir=directory()?;
     match command {

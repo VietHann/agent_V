@@ -360,6 +360,11 @@ pub fn command(args:&[String])->Result<String>{
    let rows=q.query_map([],|r|Ok(format!("{} | {} lượt | từ {} đến {}",r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
    Ok(if rows.is_empty(){"Chưa có hội thoại đã lưu.".into()}else{format!("Tóm tắt thống kê cục bộ (không dùng LLM):\n{}",rows.join("\n"))})
   }
+  ["--queue-json"]=>{
+   let mut q=db.prepare("SELECT j.id,j.plan,j.state,coalesce(c.paused,0),coalesce(c.progress,CASE WHEN j.state='DONE' THEN 100 ELSE 0 END),j.priority FROM jobs j LEFT JOIN job_control c ON c.id=j.id ORDER BY CASE WHEN j.state='RUNNING' THEN 0 WHEN j.state='QUEUED' THEN 1 ELSE 2 END,j.created DESC LIMIT 100")?;
+   let rows=q.query_map([],|r|{let state:String=r.get(2)?;let paused:i64=r.get(3)?;Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"plan":r.get::<_,String>(1)?,"state":if paused==1&&state=="QUEUED"{"PAUSED".to_owned()}else{state},"progress":r.get::<_,i64>(4)?,"priority":r.get::<_,i64>(5)?}))})?.collect::<rusqlite::Result<Vec<_>>>()?;
+   Ok(serde_json::to_string(&rows)?)
+  }
   ["--queue-events"]=>{
    let mut q=db.prepare("SELECT id,state,updated FROM jobs WHERE state IN ('DONE','FAILED') ORDER BY updated DESC,id LIMIT 100")?;
    let events=q.query_map([],|r|Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"at":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;

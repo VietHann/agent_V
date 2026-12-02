@@ -96,6 +96,8 @@ class Dashboard(Gtk.Window):
         self.event_seen = None
         self.local_log = deque(maxlen=100)
         self.monitor_timer = None
+        self.queue_timer = None
+        self.queue_poll_busy = False
         self.connect('destroy', self.shutdown_local)
 
         header = Gtk.HeaderBar()
@@ -181,6 +183,7 @@ class Dashboard(Gtk.Window):
         self.model_entry.set_placeholder_text("Model slug")
         ai.pack_start(self.model, False, False, 0)
         self.button(ai, "Lưu model và cấu hình GPT", self.save)
+        self.button(ai, "Trạng thái phiên GPT cục bộ", lambda: self.run([AGENT, "--gpt-status"], output=self.notice))
         self.button(ai, "Đăng nhập ChatGPT", lambda: self.gpt_action("--gpt-login"))
         self.button(ai, "Lấy danh sách model", lambda: self.gpt_action("--gpt-models"))
         self.button(ai, "Kiểm tra GPT inference", lambda: self.gpt_action("--gpt-check"))
@@ -220,6 +223,10 @@ class Dashboard(Gtk.Window):
         self.apps = Gtk.ComboBoxText()
         integrations.pack_start(self.apps, False, False, 0)
         self.local_apps = []
+        self.app_detail = Gtk.Label(label="Chọn ứng dụng để xem thông tin.", xalign=0)
+        self.app_detail.set_line_wrap(True)
+        integrations.pack_start(self.app_detail, False, False, 0)
+        self.apps.connect("changed", self.describe_app)
         self.button(integrations, "Mở ứng dụng đã chọn tại máy", self.open_app)
         self.workspace_label = Gtk.Label(label="Chưa chọn workspace. Chỉ dùng cục bộ trong phiên GUI.", xalign=0)
         self.workspace_label.set_line_wrap(True)
@@ -261,6 +268,15 @@ class Dashboard(Gtk.Window):
         self.task_result.set_selectable(True)
         self.task_result.set_line_wrap(True)
         tasks.pack_start(self.task_result, False, False, 0)
+        self.queue_live = Gtk.Label(label="Chưa tải hàng đợi", xalign=0)
+        self.queue_live.set_line_wrap(True)
+        self.queue_live.set_selectable(True)
+        tasks.pack_start(self.queue_live, False, False, 0)
+        self.button(tasks, "Làm mới bảng trạng thái tác vụ", self.refresh_queue)
+        self.queue_auto = Gtk.CheckButton(label="Tự làm mới hàng đợi mỗi 5 giây khi mở trang Tác vụ")
+        tasks.pack_start(self.queue_auto, False, False, 0)
+        self.queue_auto.set_active(True)
+        self.queue_poll_busy = False
         self.button(tasks, "Làm mới lịch sử", lambda: self.run([AGENT, "--tasks"], output=self.task_result))
         self.plan_text = Gtk.Entry(placeholder_text="kiểm tra CPU và RAM")
         tasks.pack_start(self.plan_text, False, False, 0)
@@ -429,6 +445,8 @@ class Dashboard(Gtk.Window):
         self.closing = True
         if self.monitor_timer is not None:
             GLib.source_remove(self.monitor_timer)
+        if self.queue_timer is not None:
+            GLib.source_remove(self.queue_timer)
         if getattr(self, "app_monitor", None) is not None:
             self.app_monitor.disconnect_by_func(self.on_apps_changed)
 
@@ -490,6 +508,41 @@ class Dashboard(Gtk.Window):
         except GLib.Error:
             if not self.closing:
                 self.notice.set_text("Không gửi được thông báo desktop.")
+
+    def describe_app(self, *_):
+        index = self.apps.get_active()
+        if index < 0 or index >= len(self.local_apps):
+            self.app_detail.set_text("Chưa chọn ứng dụng.")
+            return
+        app = self.local_apps[index]
+        self.app_detail.set_text(app.get_display_name() + " | Desktop ID: " + (app.get_id() or "không rõ") + "\n" + (app.get_description() or "Không có mô tả")[:250] + "\nChỉ hỗ trợ mở ứng dụng tại máy; chưa xác minh API điều phối.")
+
+    def refresh_queue(self):
+        if self.closing or self.queue_poll_busy:
+            return
+        self.queue_poll_busy = True
+        def worker():
+            try:
+                rows = json.loads(subprocess.check_output([AGENT, "--queue-json"], text=True, timeout=5, stderr=subprocess.DEVNULL))
+                lines = [row["id"][:8] + " | " + row["plan"] + " | " + row["state"] + " | " + str(row["progress"]) + "% | P" + str(row["priority"]) for row in rows]
+                result = "\n".join(lines[:30]) or "Hàng đợi trống."
+            except (OSError, ValueError, subprocess.SubprocessError):
+                result = "Không đọc được hàng đợi."
+            GLib.idle_add(self.receive_queue, result)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def receive_queue(self, result):
+        self.queue_poll_busy = False
+        if not self.closing:
+            self.queue_live.set_text(result)
+        return False
+
+    def poll_queue(self):
+        if self.closing:
+            return False
+        if self.queue_auto.get_active() and self.metric_stack.get_visible_child_name() == "tasks":
+            self.refresh_queue()
+        return True
 
     def poll_task_events(self):
         if self.closing:
@@ -690,8 +743,11 @@ class Dashboard(Gtk.Window):
             self.run([AGENT, "--memory-clear"], output=self.data_result)
 
     def on_page_changed(self, stack, _param):
-        if stack.get_visible_child_name() == "about" and not self.busy:
+        page = stack.get_visible_child_name()
+        if page == "about" and not self.busy:
             self.run([AGENT, "--about"], output=self.about_result)
+        elif page == "tasks":
+            self.refresh_queue()
 
     def scan_integrations(self):
         self.discover_apps()
@@ -917,5 +973,6 @@ if __name__ == "__main__":
         GLib.timeout_add(300, lambda: (Gtk.main_quit(), False)[1])
     else:
         window.monitor_timer = GLib.timeout_add_seconds(10, window.poll_task_events)
+        window.queue_timer = GLib.timeout_add_seconds(5, window.poll_queue)
         GLib.idle_add(lambda: (window.scan_integrations(), False)[1])
     Gtk.main()
