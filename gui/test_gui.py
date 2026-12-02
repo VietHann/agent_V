@@ -61,6 +61,13 @@ class LocalDiagnosticsTests(unittest.TestCase):
         text = gui.format_assessment({"executed":False,"allowed":False,"tools":[{"tool":"CPU","allowed":False}]})
         self.assertIn("Bị tắt", text)
         self.assertIn("chưa đọc chỉ số", text)
+    def test_preview_rejects_installed_service_and_network_actions(self):
+        for command in ("--gpt-login", "--gpt-chat-context", "--gpt-status", "--update", "--check-update", "--mcp-probe", "--mcp-visible", "--local-service", "--gui"):
+            self.assertFalse(gui.preview_command_allowed([gui.AGENT, command]))
+        self.assertFalse(gui.preview_command_allowed([gui.SYSTEMCTL, "--user", "stop", "agent-v.service"]))
+        self.assertFalse(gui.preview_command_allowed(["/usr/bin/xdg-open", "https://example.org"]))
+        self.assertTrue(gui.preview_command_allowed([gui.AGENT, "--queue-json"]))
+        self.assertTrue(gui.preview_command_allowed([gui.AGENT, "--data-check"]))
     def test_ui_preferences_roundtrip(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
             self.assertEqual(gui.load_ui_preferences(), {})

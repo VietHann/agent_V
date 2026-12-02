@@ -20,6 +20,14 @@ CONFIG = Path.home() / ".config/agent-v/telegram.env"
 KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_ID", "AGENT_V_GPT", "AGENT_V_GPT_MODEL", "AGENT_V_MODE")
 AGENT = "/usr/bin/agent-v"
 SYSTEMCTL = "/usr/bin/systemctl"
+LOCAL_PREVIEW = False
+
+
+def preview_command_allowed(args):
+    if len(args) < 2 or args[0] != AGENT:
+        return False
+    command = args[1]
+    return not (command.startswith("--gpt-") or command in ("--update", "--check-update", "--local-service", "--gui", "--mcp-probe", "--mcp-visible"))
 
 
 def validate(values):
@@ -254,7 +262,7 @@ class Dashboard(Gtk.Window):
 
         header = Gtk.HeaderBar()
         header.set_title("Agent V")
-        header.set_subtitle("Quản lý cục bộ · Rust background service")
+        header.set_subtitle("BẢN TEST SOURCE · dữ liệu tạm, không sửa service đã cài" if LOCAL_PREVIEW else "Quản lý cục bộ · Rust background service")
         header.set_show_close_button(True)
         self.set_titlebar(header)
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -313,6 +321,9 @@ class Dashboard(Gtk.Window):
         self.mode.set_active_id("telegram")
         overview.pack_start(self.mode, False, False, 0)
         self.label(overview, "Chọn chế độ rồi Lưu và áp dụng hoặc Khởi động. Chế độ local không kết nối Telegram.")
+        if LOCAL_PREVIEW:
+            self.label(overview, "Đang thử binary mới với dữ liệu tạm. Service thử do launcher quản lý; không đổi systemd, không GPT/Telegram, không kết nối MCP thật, không cập nhật.")
+            self.mode.set_sensitive(False)
         self.button(overview, "Lưu và áp dụng chế độ service", self.apply)
         self.button(overview, "Chạy service (không đổi autostart)", lambda: self.start_service(False))
         self.button(overview, "Dừng service (giữ autostart)", lambda: self.run([SYSTEMCTL, "--user", "stop", "agent-v.service"], done=self.refresh_service))
@@ -892,6 +903,9 @@ class Dashboard(Gtk.Window):
         threading.Thread(target=worker, daemon=True).start()
 
     def read_service_log(self, errors_only, export):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("Không đọc nhật ký service đã cài trong bản test source.")
+            return
         if self.journal_busy or self.closing:
             return
         self.journal_busy = True
@@ -913,6 +927,9 @@ class Dashboard(Gtk.Window):
         return False
 
     def open_update_terminal(self):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("Không cập nhật bản cài từ chế độ test source.")
+            return
         terminal = "/usr/bin/gnome-terminal"
         if not os.path.isfile(terminal) or not os.access(terminal, os.X_OK):
             self.update_result.set_text("Không có GNOME Terminal. Chạy agent-v --update trong Terminal tại máy.")
@@ -1094,6 +1111,9 @@ class Dashboard(Gtk.Window):
         self.assessment_result.set_text(format_assessment(data))
 
     def read_metadata(self, command, callback, timeout=8):
+        if LOCAL_PREVIEW and not preview_command_allowed([AGENT, command]):
+            self.notice.set_text("Kết nối ngoài không được sử dụng trong bản test source.")
+            return
         if self.busy or self.closing:
             return
         self.set_busy(True)
@@ -1526,6 +1546,9 @@ class Dashboard(Gtk.Window):
             self.run([AGENT, "--plan-add", text], output=self.task_result)
 
     def open_vscode_workspace(self):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("Chế độ test source chỉ nhận diện ứng dụng; không mở ứng dụng khác với HOME tạm.")
+            return
         folder = getattr(self, "workspace", None)
         if not folder or not os.path.isdir(folder):
             self.notice.set_text("Chọn workspace trước.")
@@ -1636,6 +1659,9 @@ class Dashboard(Gtk.Window):
         self.refresh_recent_workspaces()
 
     def open_selected_workspace(self):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("Chế độ test source chỉ nhận diện ứng dụng; không mở ứng dụng khác với HOME tạm.")
+            return
         folder = getattr(self, "workspace", None)
         index = self.apps.get_active()
         if not folder or not os.path.isdir(folder) or index < 0 or index >= len(self.local_apps):
@@ -1666,6 +1692,9 @@ class Dashboard(Gtk.Window):
         dialog.destroy()
 
     def open_workspace(self):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("Chế độ test source chỉ nhận diện ứng dụng; không mở ứng dụng khác với HOME tạm.")
+            return
         folder = getattr(self, "workspace", None)
         if not folder or not os.path.isdir(folder):
             self.notice.set_text("Chọn workspace trước.")
@@ -1725,6 +1754,9 @@ class Dashboard(Gtk.Window):
         self.notice.set_text(f"Phát hiện {len(self.local_apps)} ứng dụng desktop tương thích.")
 
     def open_app(self):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("Chế độ test source chỉ nhận diện ứng dụng; không mở ứng dụng khác với HOME tạm.")
+            return
         index = self.apps.get_active()
         if index < 0 or index >= len(self.local_apps):
             self.notice.set_text("Hãy phát hiện và chọn ứng dụng trước.")
@@ -1776,6 +1808,9 @@ class Dashboard(Gtk.Window):
         }
 
     def save(self):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("Bản test source không lưu cấu hình Telegram/GPT.")
+            return False
         try:
             if not self.config_ok:
                 raise ValueError("Hãy sửa cấu hình cục bộ rồi mở lại GUI.")
@@ -1802,6 +1837,9 @@ class Dashboard(Gtk.Window):
             self.run([SYSTEMCTL, "--user", "try-restart", "agent-v.service"], done=self.refresh_service)
 
     def refresh_service(self):
+        if LOCAL_PREVIEW:
+            self.service.set_text("Service thử: do launcher quản lý | systemd/autostart không thay đổi")
+            return
         if self.closing or self.service_poll_busy:
             return
         self.service_poll_busy = True
@@ -1893,6 +1931,9 @@ class Dashboard(Gtk.Window):
         return False
 
     def ask_local_ai(self, command):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("GPT trực tuyến không nằm trong lượt test source này.")
+            return
         if self.busy:
             return
         prompt = self.ai_prompt_text()
@@ -1943,6 +1984,9 @@ class Dashboard(Gtk.Window):
         threading.Thread(target=worker, daemon=True).start()
 
     def gpt_action(self, command):
+        if LOCAL_PREVIEW:
+            self.notice.set_text("Không quản lý phiên GPT trong bản test source.")
+            return
         if self.busy:
             return
         # Check at click time, not only at GUI startup.
@@ -1981,6 +2025,9 @@ class Dashboard(Gtk.Window):
             self.gpt_action("--gpt-logout")
 
     def run(self, args, output=None, done=None):
+        if LOCAL_PREVIEW and not preview_command_allowed(args):
+            self.notice.set_text("Thao tác bị tắt trong chế độ test source.")
+            return
         if self.busy:
             return
         self.set_busy(True)
@@ -2021,6 +2068,22 @@ class Dashboard(Gtk.Window):
 
 
 if __name__ == "__main__":
+    if "--local-preview" in sys.argv:
+        home = Path.home()
+        try:
+            marker = home / ".agent-v-preview"
+            info = home.lstat()
+            valid = (home.name.startswith("agent-v-preview-") and home.parent.resolve() == Path(tempfile.gettempdir()).resolve()
+                     and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+                     and marker.is_file() and not marker.is_symlink())
+        except OSError:
+            valid = False
+        if not valid:
+            raise SystemExit("Dùng scripts/preview-local.py để tạo môi trường test riêng.")
+        AGENT = str(Path(__file__).resolve().parents[1] / "target/debug/agent-v")
+        if not os.path.isfile(AGENT) or not os.access(AGENT, os.X_OK):
+            raise SystemExit("Chưa có debug build; chạy cargo build --locked.")
+        LOCAL_PREVIEW = True
     window = Dashboard()
     window.show_all()
     if "--smoke-test" in sys.argv:

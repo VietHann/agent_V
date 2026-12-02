@@ -102,6 +102,10 @@ jobs:
           target/debug/agent-v --plugin-set /p_cpu CPU
           target/debug/agent-v --plugin-json
           target/debug/agent-v --plugin-remove /p_cpu
+      - name: Isolated source preview preflight and GUI smoke test
+        run: |
+          /usr/bin/python3 scripts/preview-local.py --check-only
+          xvfb-run -a /usr/bin/python3 scripts/preview-local.py --smoke-test
       - name: Local MCP integration test
         run: python3 scripts/test-mcp-local.py
       - name: Local service integration test
