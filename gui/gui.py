@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Local GTK dashboard. Does not execute commands received from Telegram or GPT."""
 import os
+import json
 import re
 import stat
 import subprocess
@@ -113,6 +114,22 @@ class Dashboard(Gtk.Window):
         self.health.set_line_wrap(True)
         overview.pack_start(self.health, False, False, 0)
         self.button(overview, "Làm mới hệ thống", lambda: self.run([AGENT, "--status"], output=self.health))
+        self.live_metrics = Gtk.Label(label="Chưa có mẫu realtime", xalign=0)
+        self.live_metrics.set_line_wrap(True)
+        overview.pack_start(self.live_metrics, False, False, 0)
+        self.live = Gtk.CheckButton(label="Theo dõi realtime (5 giây, chỉ khi ở Tổng quan)")
+        self.live.set_active(True)
+        overview.pack_start(self.live, False, False, 0)
+        self.metric_busy = False
+        self.metric_stack = stack
+        self.metric_timer = GLib.timeout_add_seconds(5, self.refresh_metrics)
+        self.connect("destroy", lambda *_: GLib.source_remove(self.metric_timer))
+        self.resource_alerts = Gtk.Label(label="Cảnh báo: chưa có dữ liệu service", xalign=0)
+        self.resource_alerts.set_line_wrap(True)
+        overview.pack_start(self.resource_alerts, False, False, 0)
+        self.resource_history = Gtk.Label(label="Lịch sử CPU / RAM", xalign=0)
+        self.resource_history.set_line_wrap(True)
+        overview.pack_start(self.resource_history, False, False, 0)
         self.service = Gtk.Label(label="Chưa kiểm tra service", xalign=0)
         overview.pack_start(self.service, False, False, 0)
         self.button(overview, "Kiểm tra trạng thái service", self.refresh_service)
@@ -271,6 +288,42 @@ class Dashboard(Gtk.Window):
         except (OSError, ValueError):
             self.config_ok = False
             self.notice.set_text("Không đọc được cấu hình an toàn. Kiểm tra quyền file và định dạng tại máy.")
+
+    def refresh_metrics(self):
+        if self.metric_busy or not self.live.get_active() or self.metric_stack.get_visible_child_name() != "overview":
+            return True
+        self.metric_busy = True
+        def worker():
+            try:
+                sample = json.loads(subprocess.check_output([AGENT, "--metrics"], text=True, timeout=5, stderr=subprocess.DEVNULL))
+                history = json.loads(subprocess.check_output([AGENT, "--resource-history"], text=True, timeout=5, stderr=subprocess.DEVNULL))
+                GLib.idle_add(self.show_metrics, sample, history)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                GLib.idle_add(self.show_metrics, None, None)
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def show_metrics(self, sample, history):
+        self.metric_busy = False
+        if sample is None:
+            self.live_metrics.set_text("Không đọc được mẫu realtime.")
+            return False
+        def fmt(key, unit="%"):
+            value = sample.get(key)
+            return "N/A" if value is None else f"{value:.1f}{unit}"
+        self.live_metrics.set_text("CPU: " + fmt("cpu") + "   RAM: " + fmt("ram") +
+            "\nỔ đĩa /: " + fmt("disk") + " | còn " + fmt("disk_free_gib", " GiB") +
+            "\nGPU: " + str(sample.get("gpu_count", 0)) + " thiết bị | busy " + fmt("gpu") +
+            "\nMạng: RX " + fmt("rx_bps", " B/s") + " | TX " + fmt("tx_bps", " B/s") +
+            "\nSức khỏe pin: " + fmt("battery_health") + " | Nhiệt CPU: " + fmt("temp", " °C"))
+        alerts = history.get("alerts", [])
+        names = {"TEMP": "CPU nóng", "RAM": "RAM gần đầy", "DISK": "Ổ đĩa gần đầy", "BATTERY": "Pin yếu"}
+        self.resource_alerts.set_text("Cảnh báo service: " + (", ".join(names.get(a["kind"], a["kind"]) for a in alerts) if alerts else "Không có cảnh báo đang ghi nhận"))
+        points = history.get("history", [])
+        def bars(key):
+            return "".join("·" if p.get(key) is None else "▁▂▃▄▅▆▇█"[min(7, max(0, int(p[key]*8/100)))] for p in points[-30:])
+        self.resource_history.set_text("Lịch sử (mẫu 60 giây):\nCPU " + bars("cpu") + "\nRAM " + bars("ram"))
+        return False
 
     def clear_memory(self):
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Xóa lịch sử metadata công cụ? Bản sao lưu cũ không bị xóa.")

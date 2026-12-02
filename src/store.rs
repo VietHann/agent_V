@@ -35,7 +35,7 @@ fn private_file(path:&Path)->Result<()>{
  if !m.is_file()||m.permissions().mode()&0o077!=0{return Err("File dữ liệu phải là file thường, quyền 0600".into());}
  Ok(())
 }
-fn open()->Result<Connection>{
+pub(crate) fn open()->Result<Connection>{
  let path=private_dir()?.join("agent-v.sqlite3");private_file(&path)?;
  let db=Connection::open(path)?;
  db.busy_timeout(Duration::from_secs(3))?;

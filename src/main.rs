@@ -7,6 +7,7 @@ mod engine;
 mod tasks;
 mod discovery;
 mod store;
+mod metrics;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use intent::Intent;
@@ -138,6 +139,13 @@ async fn main() -> std::process::ExitCode {
         println!("agent-v {}", env!("CARGO_PKG_VERSION"));
         return std::process::ExitCode::SUCCESS;
     }
+    if arg.as_deref()==Some("--metrics"){
+        match serde_json::to_string(&metrics::sample().await){Ok(s)=>println!("{s}"),Err(_)=>return std::process::ExitCode::FAILURE};
+        return std::process::ExitCode::SUCCESS;
+    }
+    if arg.as_deref()==Some("--resource-history"){
+        return match metrics::history(){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Không đọc được lịch sử tài nguyên.");std::process::ExitCode::FAILURE}};
+    }
     if arg.as_deref() == Some("--status") {
         println!("{}", health::status().await);
         return std::process::ExitCode::SUCCESS;
@@ -164,6 +172,7 @@ async fn main() -> std::process::ExitCode {
     tokio::select! {
         _ = run(bot, owner) => {},
         _ = store::worker() => {},
+        _ = metrics::worker() => {},
         _ = tokio::signal::ctrl_c() => {},
         _ = terminate.recv() => {},
     }
