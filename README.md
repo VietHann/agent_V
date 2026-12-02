@@ -83,3 +83,7 @@ Chọn slug từ model catalog, đặt AGENT_V_GPT_MODEL và AGENT_V_GPT=1 trong
 ## Gói Debian (.deb)
 
 Artifact CI cũng chứa gói amd64 cho Ubuntu 24.04. Sau khi xác minh nguồn và checksum, có thể cài bằng trình quản lý gói Ubuntu. Gói chỉ cài binary, unit user và config mẫu; không tự đăng nhập, không bật service và không yêu cầu daemon chạy root. Tạo ~/.config/agent-v với quyền 0700, chép mẫu từ /usr/share/agent-v/telegram.env.example với quyền 0600 và cấu hình tại máy. Sau đó daemon-reload và enable user service. Nếu đã cài bằng script, gỡ bản cũ trước để tránh unit và binary bị trùng.
+
+### Chẩn đoán lỗi GPT (v0.2.1)
+
+Dùng `AGENT_V_GPT_MODEL=gpt-6.2-sol agent-v --gpt-check` hoặc chọn một slug thực sự có trong catalog. Lệnh in model, HTTP status, request ID và mã lỗi đã lọc; không in token, nội dung prompt hoặc toàn bộ response. Nếu API báo giới hạn usage, kiểm tra ChatGPT Settings → Usage và không tự động chuyển model hoặc tài khoản để né giới hạn.
