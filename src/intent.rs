@@ -28,7 +28,7 @@ pub fn local_plan(text:&str)->Vec<Intent>{
     if direct!=Intent::Unknown{return vec![direct];}
     let normalized=text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let normalized=normalized.trim_end_matches(['?','.','!']);
-    let Some(rest)=["kiểm tra ","xem ","check ","show "].iter().find_map(|prefix|normalized.strip_prefix(prefix)) else{return Vec::new();};
+    let Some(rest)=["kiểm tra ","xem ","check ","show "].iter().find_map(|prefix|normalized.strip_prefix(*prefix)) else{return Vec::new();};
     let rest=rest.replace(" và ",",").replace(" and ",",");
     let mut items=Vec::new();
     for part in rest.split(','){

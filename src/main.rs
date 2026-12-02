@@ -22,7 +22,7 @@ fn authorized(message: &Message, owner: i64, now: u64) -> bool {
         && now.saturating_sub(message.date) <= 180
 }
 
-async fn resolve(text: &str,last_ai:&mut Option<std::time::Instant>,_memory:&engine::Memory)->Result<Vec<Intent>,String>{
+async fn resolve(text: &str,last_ai:&mut Option<std::time::Instant>)->Result<Vec<Intent>,String>{
     if let Some(plan)=store::persistent_recall(text){return Ok(plan);}
     let plan=intent::local_plan(text);
     if !plan.is_empty(){return Ok(plan);}
@@ -41,7 +41,6 @@ async fn run(bot: Bot, owner: i64) {
     let mut offset = None;
     let mut retry = 1;
     let mut last_ai = None;
-    let mut memory=engine::Memory::default();
     let mut journal=tasks::Journal::open().ok();
     loop {
         match bot.updates(offset).await {
@@ -61,13 +60,12 @@ async fn run(bot: Bot, owner: i64) {
                     }
                     let Some(text) = message.text else { continue };
                     if text.len() > 2048 { continue; }
-                    let plan=resolve(&text,&mut last_ai,&memory).await;
+                    let plan=resolve(&text,&mut last_ai).await;
                     let (response,id,menu,observed)=match plan{
                         Ok(plan) if !plan.is_empty() && store::permitted(&plan)=>{
                             let id=journal.as_mut().map(|j|j.start(&plan));
                             let results=engine::collect(&plan).await;
                             let response=engine::format_results(&results,store::detailed_response());
-                            if store::recall_enabled(){memory.remember(&plan);}
                             (response,id,plan==vec![Intent::Help],plan)
                         }
                         Ok(_)=>("Yêu cầu không được hỗ trợ hoặc tool bị tắt. Dùng /help.".into(),None,false,Vec::new()),

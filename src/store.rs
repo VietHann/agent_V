@@ -160,8 +160,8 @@ pub async fn worker(){
      Ok(Some(j))=>{
       let items=engine::plan(&j.plan);
       let result=if !allowed(&db,&items).unwrap_or(false){complete(&db,&j,false,"Tool bị tắt hoặc kế hoạch không hợp lệ",false)}
-       else{match tokio::time::timeout(Duration::from_secs(10),engine::execute(&items)).await{
-        Ok(output)=>{let ok=!output.contains("không khả dụng");complete(&db,&j,ok,&output,true)},
+       else{match tokio::time::timeout(Duration::from_secs(10),engine::collect(&items)).await{
+        Ok(results)=>{let ok=!results.is_empty()&&results.iter().all(|r|r.quality!=engine::Quality::Unavailable);let output=engine::format_results(&results,false);complete(&db,&j,ok,&output,true)},
         Err(_)=>complete(&db,&j,false,"Hết thời gian đọc chỉ số",true),
        }};
       if result.is_err(){eprintln!("Không cập nhật được tác vụ SQLite.");}
@@ -176,7 +176,6 @@ pub async fn worker(){
  }
 }
 pub fn detailed_response()->bool{open().and_then(|db|setting(&db,"detailed_response")).unwrap_or(0)==1}
-pub fn recall_enabled()->bool{open().and_then(|db|setting(&db,"memory_enabled")).unwrap_or(0)==1}
 pub fn persistent_recall(text:&str)->Option<Vec<Intent>>{
  let text=text.trim().trim_end_matches(['?','.','!']).to_lowercase();
  if !matches!(text.as_str(),"kiểm tra lại"|"xem lại chỉ số"|"cập nhật lại chỉ số"|"check again"|"refresh metrics"){return None;}

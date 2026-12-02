@@ -1,7 +1,7 @@
 //! Closed, read-only tool registry. No dynamic execution, paths or shell input.
 use crate::{health, intent::{self,Intent}};
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs, io::Write, os::unix::fs::{PermissionsExt,DirBuilderExt,OpenOptionsExt}, path::{Path,PathBuf}, time::{Duration,Instant}};
+use std::{collections::BTreeMap, fs, io::Write, os::unix::fs::{PermissionsExt,DirBuilderExt,OpenOptionsExt}, path::{Path,PathBuf}, time::Duration};
 
 const TOOLS: &[(&str,Intent,&str)] = &[
     ("STATUS",Intent::Status,"system"), ("CPU",Intent::Cpu,"system"),
@@ -80,27 +80,6 @@ pub fn format_results(results:&[ToolResult],detailed:bool)->String{
         lines.push(r.text.clone());
     }
     lines.join("\n")
-}
-pub async fn execute(items: &[Intent]) -> String {
-    if items.is_empty() || items.len()>3 || items.contains(&Intent::Unknown) {
-        return "Chưa hỗ trợ yêu cầu này. Dùng /help.".into();
-    }
-    format_results(&collect(items).await,false)
-}
-
-#[derive(Default)]
-pub struct Memory { last: Option<(Instant,Vec<Intent>)> }
-impl Memory {
-    pub fn remember(&mut self, items: &[Intent]) {
-        if !items.is_empty() && !items.contains(&Intent::Help) && !items.contains(&Intent::Unknown) {
-            self.last=Some((Instant::now(),items.to_vec()));
-        }
-    }
-    pub fn recall(&self,text: &str)->Option<Vec<Intent>> {
-        let normalized=text.trim().trim_end_matches(['?','!','.']).to_lowercase();
-        if !matches!(normalized.as_str(),"kiểm tra lại"|"xem lại chỉ số"|"cập nhật lại chỉ số"){return None;}
-        self.last.as_ref().filter(|(t,_)|t.elapsed()<Duration::from_secs(300)).map(|(_,v)|v.clone())
-    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -200,10 +179,5 @@ mod tests{
         edit_plugins(&path,"/p_pin",None).unwrap();
         assert!(Plugins::load(&path).unwrap().resolve("/p_pin").is_none());
         fs::remove_dir_all(dir).unwrap();
-    }
-    #[test] fn memory_only_explicit(){
-        let mut m=Memory::default();m.remember(&[Intent::Cpu]);
-        assert_eq!(m.recall("kiểm tra lại?"),Some(vec![Intent::Cpu]));
-        assert!(m.recall("mở terminal").is_none());
     }
 }
