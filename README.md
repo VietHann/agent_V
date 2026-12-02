@@ -19,7 +19,7 @@ Trợ lý Telegram cá nhân cho Ubuntu, ưu tiên Rust nhẹ, tiếng Việt v�
 
 ## Cài đặt
 
-Có thể tải bản dựng x86_64 từ [GitHub Actions](https://github.com/VietHann/agent_V/actions) sau khi CI thành công. Giải nén ZIP artifact, kiểm tra checksum, giải nén tar.gz rồi vào thư mục `agent-v-linux-x86_64` và chạy `sh scripts/install.sh --prebuilt`. Xem [CI.md](docs/CI.md).
+Tải gói .deb amd64 từ [GitHub Releases](https://github.com/VietHann/agent_V/releases), kiểm tra SHA256 và cài bằng APT. Bản tar.gz cũng có trong release; chỉ bản .deb có GUI được cài vào menu Ubuntu. CI thông thường chỉ kiểm thử mã nguồn, không tạo gói cài mới.
 
 Yêu cầu Ubuntu/Linux, Rust stable và Cargo. Đọc mã nguồn trước khi chạy. Không chạy bằng sudo.
 
@@ -88,7 +88,7 @@ Chọn slug từ model catalog, đặt AGENT_V_GPT_MODEL và AGENT_V_GPT=1 trong
 
 ## Gói Debian (.deb)
 
-Artifact CI cũng chứa gói amd64 cho Ubuntu 24.04. Sau khi xác minh nguồn và checksum, có thể cài bằng trình quản lý gói Ubuntu. Gói chỉ cài binary, unit user và config mẫu; không tự đăng nhập, không bật service và không yêu cầu daemon chạy root. Tạo ~/.config/agent-v với quyền 0700, chép mẫu từ /usr/share/agent-v/telegram.env.example với quyền 0600 và cấu hình tại máy. Sau đó daemon-reload và enable user service. Nếu đã cài bằng script, gỡ bản cũ trước để tránh unit và binary bị trùng.
+Bản phát hành đã duyệt chứa gói amd64 cho Ubuntu 24.04. Sau khi xác minh nguồn và checksum, có thể cài bằng trình quản lý gói Ubuntu. Gói chỉ cài binary, unit user và config mẫu; không tự đăng nhập, không bật service và không yêu cầu daemon chạy root. Tạo ~/.config/agent-v với quyền 0700, chép mẫu từ /usr/share/agent-v/telegram.env.example với quyền 0600 và cấu hình tại máy. Sau đó daemon-reload và enable user service. Nếu đã cài bằng script, gỡ bản cũ trước để tránh unit và binary bị trùng.
 
 ### Chẩn đoán lỗi GPT (v0.2.1)
 

@@ -19,7 +19,7 @@ Thay đổi đang phát triển nằm trong Unreleased; không phải thông bá
 
 ## [1.0.1] - 2026-12-02
 
-- Mã nguồn bổ sung tự nhận diện AGY/Codex qua PATH và NVM. Trạng thái công bố cần đối chiếu GitHub Releases; không suy ra từ số version trong Cargo.toml.
+- Tự nhận diện AGY/Codex qua PATH và NVM; đã được công bố theo workflow cũ trước khi áp dụng chính sách phát hành thủ công.
 - GUI tự quét ứng dụng; không thực thi binary được phát hiện.
 
 ## [1.0.0] - 2026-12-02

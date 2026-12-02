@@ -59,6 +59,8 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+      - name: Release policy tests
+        run: python3 scripts/test-release.py
       - name: GUI dependencies
         run: sudo apt-get update && sudo apt-get install -y python3-gi gir1.2-gtk-3.0 xvfb xauth
       - name: GUI smoke test
