@@ -4,3 +4,8 @@
 !config/telegram.env.example
 *.token
 credentials.json
+
+profile.json
+client-id
+host-id
+*.tmp

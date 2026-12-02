@@ -1,4 +1,5 @@
 mod health;
+mod chatgpt;
 mod intent;
 mod telegram;
 
@@ -15,8 +16,20 @@ fn authorized(message: &Message, owner: i64, now: u64) -> bool {
         && now.saturating_sub(message.date) <= 180
 }
 
-async fn reply(text: &str) -> String {
-    match intent::parse(text) {
+async fn reply(text: &str, last_ai: &mut Option<std::time::Instant>) -> String {
+    let mut selected = intent::parse(text);
+    if selected == Intent::Unknown && !text.starts_with('/')
+        && std::env::var("AGENT_V_GPT").as_deref() == Ok("1") {
+        if last_ai.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+            return "Vui lòng thử lại sau 15 giây.".into();
+        }
+        *last_ai = Some(std::time::Instant::now());
+        match chatgpt::classify(text).await {
+            Ok(i) => selected = i,
+            Err(e) => return format!("GPT: {e}"),
+        }
+    }
+    match selected {
         Intent::Help => intent::HELP.into(),
         Intent::Status => health::status().await,
         Intent::Memory => health::memory(),
@@ -32,6 +45,7 @@ async fn reply(text: &str) -> String {
 async fn run(bot: Bot, owner: i64) {
     let mut offset = None;
     let mut retry = 1;
+    let mut last_ai = None;
     loop {
         match bot.updates(offset).await {
             Ok(mut updates) => {
@@ -50,7 +64,7 @@ async fn run(bot: Bot, owner: i64) {
                     }
                     let Some(text) = message.text else { continue };
                     if text.len() > 2048 { continue; }
-                    let response = reply(&text).await;
+                    let response = reply(&text, &mut last_ai).await;
                     if bot.send(owner, &response).await.is_err() {
                         eprintln!("Không gửi được phản hồi Telegram.");
                     }
@@ -67,7 +81,14 @@ async fn run(bot: Bot, owner: i64) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("--status") {
+    let arg = std::env::args().nth(1);
+    if let Some(command @ ("--gpt-login" | "--gpt-models" | "--gpt-logout" | "--gpt-check")) = arg.as_deref() {
+        return match chatgpt::local_command(command).await {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => { eprintln!("{e}"); std::process::ExitCode::FAILURE }
+        };
+    }
+    if arg.as_deref() == Some("--status") {
         println!("{}", health::status().await);
         return std::process::ExitCode::SUCCESS;
     }

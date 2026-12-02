@@ -62,6 +62,19 @@ Cấu hình cục bộ được giữ lại. Có thể thu hồi token bot trong
 
 Service hoạt động trong khi máy thức và có mạng, kể cả khi khóa màn hình. Không hoạt động khi suspend hoặc tắt nguồn. User service mặc định không bảo đảm chạy trước đăng nhập. Không thay đổi chính sách nguồn điện hay khóa màn hình.
 
-Chưa có đăng nhập GPT, screenshot, tích hợp AGY/Codex, file manager hoặc thao tác ghi. Xem [nghiên cứu](docs/RESEARCH.md) và [kế hoạch](docs/ROADMAP.md).
+Có mã triển khai đăng nhập GPT và phân loại ý định chỉ đọc (chưa xác minh đăng nhập thật). Chưa có screenshot, tích hợp AGY/Codex, file manager hoặc thao tác ghi. Xem [nghiên cứu](docs/RESEARCH.md) và [kế hoạch](docs/ROADMAP.md).
 
 Chưa có kết quả build/benchmark trên Ubuntu thực tế. Các mục tiêu idle CPU gần 0% và RAM dưới 30 MB là mục tiêu, không phải số đo.
+
+## Kết nối ChatGPT (thử nghiệm)
+
+Chỉ thực hiện đăng nhập tại laptop, không thông qua Telegram. Dừng service trước khi thao tác phiên đăng nhập. Không chạy các lệnh này đồng thời với daemon.
+
+```sh
+systemctl --user stop agent-v.service
+~/.local/bin/agent-v --gpt-login
+~/.local/bin/agent-v --gpt-models
+~/.local/bin/agent-v --gpt-check
+```
+
+Chọn slug từ model catalog, đặt AGENT_V_GPT_MODEL và AGENT_V_GPT=1 trong telegram.env, sau đó khởi động lại service. Chỉ các tin nhắn không phải slash command và không khớp router nội bộ được gửi đến GPT. Không gửi thông tin bí mật trong yêu cầu. GPT chỉ phân loại một trong các chỉ số sức khỏe hệ thống; không có quyền chạy code. Tắt bằng AGENT_V_GPT=0. Có thể thu hồi bằng --gpt-logout (dừng service trước). Tài khoản và usage được quản lý tại ChatGPT Settings → Usage. Phiên được giữ cục bộ với quyền 0600. Mã OAuth này cần kiểm thử với tài khoản đủ điều kiện; không cam kết tương thích tất cả tài khoản/workspace.
