@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Agent V
+Comment=Trung tâm quản lý laptop cá nhân
+Exec=/usr/bin/agent-v --gui
+Icon=agent-v
+Terminal=false
+Categories=Utility;System;
+StartupNotify=true

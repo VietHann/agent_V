@@ -96,3 +96,7 @@ agent-v --update
 ```
 
 Chỉ chạy tại terminal trên laptop. Kiểm tra GitHub Releases, so sánh version, hỏi xác nhận, tải .deb, kiểm tra SHA256 digest do GitHub cung cấp và metadata Debian, rồi gọi apt để cài. Không tự chạy cập nhật qua Telegram, không bỏ qua xác nhận hoặc sudo tự động. Phiên GPT và cấu hình user được giữ nguyên. SHA256 từ cùng nguồn GitHub không thay thế chữ ký độc lập; chỉ cài bản phát hành từ repository tin cậy. CI tự phát hành version mới từ main sau khi build/test thành công, không ghi đè release cũ. Cần tăng version Cargo.toml cho mỗi bản mới. Bản cũ hơn v0.2.2 cần cập nhật thủ công một lần.
+
+## GUI v0.3.0
+
+Sau khi cài .deb, mở Agent V từ menu ứng dụng GNOME hoặc chạy `agent-v --gui`. GTK3/Python hệ thống chỉ được khởi chạy khi mở GUI; Rust daemon không phụ thuộc GTK runtime khi hoạt động. Dashboard đọc CPU/RAM/pin, điều khiển trạng thái user service cục bộ, lưu cấu hình Telegram và chọn model GPT, đăng nhập qua browser, kiểm tra inference và bản cập nhật. Để quản lý phiên GPT, dừng service trước. GUI không hiển thị raw stderr hay token. Cài cập nhật vẫn thực hiện trong terminal với xác nhận. Các adapter AGY/Codex/MCP chưa được triển khai; trang tích hợp chỉ mô tả trạng thái và liên kết tài liệu. GUI hiện được hỗ trợ qua gói Debian, không phải bản tarball. CI có kiểm tra GTK qua Xvfb, chưa thay thế kiểm thử GNOME/Wayland thực tế.

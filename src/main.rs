@@ -96,6 +96,16 @@ async fn main() -> std::process::ExitCode {
             Err(e) => { eprintln!("Cập nhật: {e}"); std::process::ExitCode::FAILURE }
         };
     }
+    if arg.as_deref() == Some("--gui") {
+        let status = std::process::Command::new("/usr/bin/python3")
+            .arg("/usr/share/agent-v/gui.py").status();
+        return if status.is_ok_and(|s| s.success()) {
+            std::process::ExitCode::SUCCESS
+        } else {
+            eprintln!("Không mở được GUI. Hãy cài gói Debian Agent V.");
+            std::process::ExitCode::FAILURE
+        };
+    }
     if arg.as_deref() == Some("--version") {
         println!("agent-v {}", env!("CARGO_PKG_VERSION"));
         return std::process::ExitCode::SUCCESS;

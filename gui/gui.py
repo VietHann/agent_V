@@ -1,0 +1,314 @@
+#!/usr/bin/python3
+"""Local GTK dashboard. Does not execute commands received from Telegram or GPT."""
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+CONFIG = Path.home() / ".config/agent-v/telegram.env"
+KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_ID", "AGENT_V_GPT", "AGENT_V_GPT_MODEL")
+AGENT = "/usr/bin/agent-v"
+SYSTEMCTL = "/usr/bin/systemctl"
+
+
+def validate(values):
+    token = values["TELEGRAM_BOT_TOKEN"]
+    owner = values["TELEGRAM_OWNER_ID"]
+    model = values["AGENT_V_GPT_MODEL"]
+    if token and not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        raise ValueError("Bot token không đúng định dạng.")
+    if owner and (not re.fullmatch(r"[1-9][0-9]{0,18}", owner) or int(owner) > 2**63-1):
+        raise ValueError("Telegram User ID phải là số dương hợp lệ.")
+    if model and not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", model):
+        raise ValueError("Tên model không hợp lệ.")
+    if values["AGENT_V_GPT"] not in ("0", "1"):
+        raise ValueError("Cấu hình GPT không hợp lệ.")
+    if values["AGENT_V_GPT"] == "1" and not model:
+        raise ValueError("Hãy chọn model trước khi bật GPT.")
+
+
+def load_config():
+    values = dict.fromkeys(KEYS, "")
+    values["AGENT_V_GPT"] = "0"
+    lines = []
+    if CONFIG.exists() or CONFIG.is_symlink():
+        st = CONFIG.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("File cấu hình phải thuộc tài khoản hiện tại và có quyền 0600.")
+        if st.st_size > 65536:
+            raise ValueError("File cấu hình quá lớn.")
+        lines = CONFIG.read_text(encoding="utf-8").splitlines()
+        seen = set()
+        for line in lines:
+            key, sep, value = line.partition("=")
+            if sep and key.strip() in KEYS:
+                if key != key.strip() or key in seen:
+                    raise ValueError("File cấu hình có dòng trùng hoặc định dạng không hỗ trợ.")
+                seen.add(key)
+                values[key] = value
+    validate(values)
+    return values, lines
+
+
+def save_config(values):
+    validate(values)
+    _, lines = load_config()
+    CONFIG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = CONFIG.parent.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError("Thư mục ~/.config/agent-v phải thuộc bạn và có quyền 0700.")
+    preserved = [line for line in lines if line.partition("=")[0] not in KEYS]
+    text = "\n".join(preserved + [f"{key}={values[key]}" for key in KEYS]) + "\n"
+    fd, name = tempfile.mkstemp(prefix=".telegram-", dir=CONFIG.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, CONFIG)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+class Dashboard(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Agent V — Trung tâm quản lý")
+        self.set_default_size(940, 650)
+        self.connect("destroy", Gtk.main_quit)
+        self.busy = False
+        self.buttons = []
+        self.model_names = set()
+        self.config_ok = True
+
+        header = Gtk.HeaderBar()
+        header.set_title("Agent V")
+        header.set_subtitle("Quản lý cục bộ · Rust background service")
+        header.set_show_close_button(True)
+        self.set_titlebar(header)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        outer.set_border_width(16)
+        self.add(outer)
+        stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        sidebar = Gtk.StackSidebar(stack=stack)
+        split = Gtk.Box(spacing=16)
+        split.pack_start(sidebar, False, False, 0)
+        split.pack_start(stack, True, True, 0)
+        outer.pack_start(split, True, True, 0)
+        self.notice = Gtk.Label(label="Sẵn sàng", xalign=0)
+        self.notice.set_line_wrap(True)
+        outer.pack_end(self.notice, False, False, 0)
+
+        overview = self.page(stack, "overview", "Tổng quan")
+        self.health = Gtk.Label(label="Chọn Làm mới để đọc hệ thống.", xalign=0)
+        self.health.set_selectable(True)
+        self.health.set_line_wrap(True)
+        overview.pack_start(self.health, False, False, 0)
+        self.button(overview, "Làm mới hệ thống", lambda: self.run([AGENT, "--status"], output=self.health))
+        self.service = Gtk.Label(label="Chưa kiểm tra service", xalign=0)
+        overview.pack_start(self.service, False, False, 0)
+        self.button(overview, "Kiểm tra trạng thái service", self.refresh_service)
+        self.button(overview, "Bật tự khởi động và chạy", self.start_service)
+        self.button(overview, "Dừng và tắt tự khởi động", lambda: self.run([SYSTEMCTL, "--user", "disable", "--now", "agent-v.service"], done=self.refresh_service))
+
+        settings = self.page(stack, "telegram", "Telegram")
+        self.label(settings, "Cấu hình bot riêng. Token chỉ lưu trên laptop, không hiện trong nhật ký GUI.")
+        self.token = Gtk.Entry()
+        self.token.set_visibility(False)
+        self.token.set_placeholder_text("Bot token")
+        settings.pack_start(self.token, False, False, 0)
+        self.owner = Gtk.Entry()
+        self.owner.set_placeholder_text("Telegram User ID của bạn")
+        settings.pack_start(self.owner, False, False, 0)
+        self.button(settings, "Lưu cấu hình", self.save)
+        self.label(settings, "Sau khi lưu, bật service tại Tổng quan. Nếu đang chạy, chọn áp dụng cấu hình.")
+        self.button(settings, "Áp dụng cấu hình cho service đang chạy", self.apply)
+
+        ai = self.page(stack, "ai", "AI Models")
+        self.label(ai, "Đăng nhập qua trình duyệt chính thức. Hãy dừng service trước khi quản lý phiên GPT.")
+        self.gpt_enabled = Gtk.CheckButton(label="Bật GPT cho yêu cầu giám sát chưa nhận diện")
+        ai.pack_start(self.gpt_enabled, False, False, 0)
+        self.model = Gtk.ComboBoxText.new_with_entry()
+        self.model_entry = self.model.get_child()
+        self.model_entry.set_placeholder_text("Model slug")
+        ai.pack_start(self.model, False, False, 0)
+        self.button(ai, "Lưu model và cấu hình GPT", self.save)
+        self.button(ai, "Đăng nhập ChatGPT", lambda: self.gpt_action("--gpt-login"))
+        self.button(ai, "Lấy danh sách model", lambda: self.gpt_action("--gpt-models"))
+        self.button(ai, "Kiểm tra GPT inference", lambda: self.gpt_action("--gpt-check"))
+        self.button(ai, "Thu hồi kết nối GPT", self.logout)
+        self.gpt_result = Gtk.Label(label="Chưa kiểm tra kết nối.", xalign=0)
+        self.gpt_result.set_line_wrap(True)
+        ai.pack_start(self.gpt_result, False, False, 0)
+
+        integrations = self.page(stack, "integrations", "Tích hợp")
+        self.label(integrations, "Quản lý kết nối hiện có: Telegram và ChatGPT. AGY Lab, Codex và MCP chưa có adapter được xác minh.")
+        self.label(integrations, "Phiên bản này không điều khiển desktop, chạy shell từ xa hoặc gửi file cá nhân.")
+        self.button(integrations, "Mở tài liệu tích hợp", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/blob/main/docs/RESEARCH.md"]))
+
+        updates = self.page(stack, "updates", "Cập nhật")
+        self.update_result = Gtk.Label(label="Kiểm tra bản phát hành chính thức.", xalign=0)
+        self.update_result.set_line_wrap(True)
+        updates.pack_start(self.update_result, False, False, 0)
+        self.button(updates, "Kiểm tra phiên bản", lambda: self.run([AGENT, "--version"], output=self.update_result))
+        self.button(updates, "Kiểm tra cập nhật", lambda: self.run([AGENT, "--check-update"], output=self.update_result))
+        self.label(updates, "Cài bản mới từ Terminal: agent-v --update. Cần xác nhận cục bộ.")
+        self.button(updates, "Mở trang Releases", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/releases"]))
+
+        try:
+            values, _ = load_config()
+            self.token.set_text(values["TELEGRAM_BOT_TOKEN"])
+            self.owner.set_text(values["TELEGRAM_OWNER_ID"])
+            self.gpt_enabled.set_active(values["AGENT_V_GPT"] == "1")
+            self.model_entry.set_text(values["AGENT_V_GPT_MODEL"])
+        except (OSError, ValueError):
+            self.config_ok = False
+            self.notice.set_text("Không đọc được cấu hình an toàn. Kiểm tra quyền file và định dạng tại máy.")
+
+    def page(self, stack, key, title):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_border_width(12)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(box)
+        stack.add_titled(scroll, key, title)
+        self.label(box, title)
+        return box
+
+    def label(self, box, text):
+        label = Gtk.Label(label=text, xalign=0)
+        label.set_line_wrap(True)
+        box.pack_start(label, False, False, 0)
+
+    def button(self, box, title, fn):
+        button = Gtk.Button(label=title)
+        button.connect("clicked", lambda _button: fn())
+        box.pack_start(button, False, False, 0)
+        self.buttons.append(button)
+
+    def set_busy(self, busy):
+        self.busy = busy
+        for button in self.buttons:
+            button.set_sensitive(not busy)
+
+    def values(self):
+        return {
+            "TELEGRAM_BOT_TOKEN": self.token.get_text().strip(),
+            "TELEGRAM_OWNER_ID": self.owner.get_text().strip(),
+            "AGENT_V_GPT": "1" if self.gpt_enabled.get_active() else "0",
+            "AGENT_V_GPT_MODEL": self.model_entry.get_text().strip(),
+        }
+
+    def save(self):
+        try:
+            if not self.config_ok:
+                raise ValueError("Hãy sửa cấu hình cục bộ rồi mở lại GUI.")
+            save_config(self.values())
+            self.notice.set_text("Đã lưu cấu hình cục bộ.")
+            return True
+        except (OSError, ValueError) as exc:
+            self.notice.set_text(str(exc) if isinstance(exc, ValueError) else "Không lưu được cấu hình.")
+            return False
+
+    def start_service(self):
+        if not self.token.get_text().strip() or not self.owner.get_text().strip():
+            self.notice.set_text("Hãy nhập token và User ID tại Telegram trước.")
+            return
+        if self.save():
+            self.run([SYSTEMCTL, "--user", "enable", "--now", "agent-v.service"], done=self.refresh_service)
+
+    def apply(self):
+        if self.save():
+            self.run([SYSTEMCTL, "--user", "try-restart", "agent-v.service"], done=self.refresh_service)
+
+    def refresh_service(self):
+        self.run([SYSTEMCTL, "--user", "is-active", "agent-v.service"], output=self.service)
+
+    def gpt_action(self, command):
+        if self.busy:
+            return
+        # Check at click time, not only at GUI startup.
+        self.set_busy(True)
+        self.notice.set_text("Đang kiểm tra service…")
+        def worker():
+            try:
+                status = subprocess.run([SYSTEMCTL, "--user", "show", "-p", "ActiveState", "--value", "agent-v.service"],
+                                        capture_output=True, text=True, timeout=10)
+                if status.returncode != 0 or status.stdout.strip() not in ("inactive", "failed"):
+                    GLib.idle_add(self.block_gpt)
+                    return
+                env = os.environ.copy()
+                model = selected
+                if model:
+                    env["AGENT_V_GPT_MODEL"] = model
+                else:
+                    env.pop("AGENT_V_GPT_MODEL", None)
+                self.execute([AGENT, command], self.gpt_result, None, env, command)
+            except (OSError, subprocess.TimeoutExpired):
+                GLib.idle_add(self.finish, False, "Không kiểm tra được service.", self.gpt_result, None, None)
+        selected = self.model_entry.get_text().strip()
+        threading.Thread(target=worker, daemon=True).start()
+
+    def block_gpt(self):
+        self.set_busy(False)
+        self.notice.set_text("Hãy dừng service tại Tổng quan trước khi quản lý phiên GPT.")
+        return False
+
+    def logout(self):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.YES_NO, text="Thu hồi kết nối ChatGPT?")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self.gpt_action("--gpt-logout")
+
+    def run(self, args, output=None, done=None):
+        if self.busy:
+            return
+        self.set_busy(True)
+        self.notice.set_text("Đang xử lý…")
+        threading.Thread(target=self.execute, args=(args, output, done, None, None), daemon=True).start()
+
+    def execute(self, args, output, done, env, command):
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=240 if command == "--gpt-login" else 90, env=env)
+            text = result.stdout.strip()
+            # Do not show raw stderr: external programs may contain sensitive metadata.
+            if not result.returncode == 0:
+                text = "Thao tác chưa thành công. Kiểm tra trạng thái hoặc dùng CLI để chẩn đoán."
+            GLib.idle_add(self.finish, result.returncode == 0, text, output, done, command)
+        except (OSError, subprocess.TimeoutExpired):
+            GLib.idle_add(self.finish, False, "Không chạy được tác vụ hoặc đã hết thời gian.", output, None, None)
+
+    def finish(self, ok, text, output, done, command):
+        self.set_busy(False)
+        if command == "--gpt-models" and ok:
+            selected = self.model_entry.get_text()
+            self.model.remove_all()
+            for slug in text.splitlines():
+                if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", slug):
+                    self.model.append_text(slug)
+            self.model_entry.set_text(selected)
+            text = "Đã tải danh sách model. Chọn model và lưu."
+        if output is not None:
+            output.set_text(text[:4000] or ("Thành công" if ok else "Không thành công"))
+        self.notice.set_text("Hoàn thành." if ok else "Thao tác không thành công.")
+        if ok and done:
+            done()
+        return False
+
+
+if __name__ == "__main__":
+    window = Dashboard()
+    window.show_all()
+    if "--smoke-test" in sys.argv:
+        GLib.timeout_add(300, lambda: (Gtk.main_quit(), False)[1])
+    Gtk.main()

@@ -23,6 +23,12 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+      - name: GUI dependencies
+        run: sudo apt-get update && sudo apt-get install -y python3-gi gir1.2-gtk-3.0 xvfb xauth
+      - name: GUI smoke test
+        run: |
+          /usr/bin/python3 -m py_compile gui/gui.py
+          HOME="$(mktemp -d)" xvfb-run -a /usr/bin/python3 gui/gui.py --smoke-test
       - name: Check formatting (report only until source is formatted)
         continue-on-error: true
         run: cargo fmt --all -- --check
