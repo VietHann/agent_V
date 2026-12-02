@@ -366,8 +366,13 @@ class Dashboard(Gtk.Window):
         mcp.pack_start(self.mcp_result, False, False, 0)
         self.button(mcp, "Lưu và bật cấu hình endpoint", lambda: self.run([AGENT, "--mcp-config", str(self.mcp_port.get_value_as_int())], output=self.mcp_result))
         self.button(mcp, "Tắt MCP", lambda: self.run([AGENT, "--mcp-disable"], output=self.mcp_result))
+        self.button(mcp, "Nạp cấu hình và trạng thái lần kiểm tra", lambda: self.read_metadata("--mcp-config-json", self.show_mcp_config))
         self.button(mcp, "Xem cấu hình", lambda: self.run([AGENT, "--mcp-status"], output=self.mcp_result))
-        self.button(mcp, "Kiểm tra kết nối và danh sách tool", lambda: self.run([AGENT, "--mcp-probe"], output=self.mcp_result))
+        self.mcp_select = Gtk.ComboBoxText()
+        mcp.pack_start(self.mcp_select, False, False, 0)
+        self.mcp_select.connect("changed", lambda widget: self.mcp_tool.set_text(widget.get_active_id() or ""))
+        self.button(mcp, "Kiểm tra kết nối và danh sách tool", lambda: self.read_metadata("--mcp-probe", self.show_mcp_tools, 25))
+        self.button(mcp, "Xóa toàn bộ quyền hiển thị", self.reset_mcp_visibility)
         self.mcp_tool = Gtk.Entry(placeholder_text="Tên tool đã phát hiện")
         mcp.pack_start(self.mcp_tool, False, False, 0)
         self.button(mcp, "Cho phép hiển thị metadata", lambda: self.run([AGENT, "--mcp-tool-visible", self.mcp_tool.get_text().strip(), "on"], output=self.mcp_result))
@@ -544,6 +549,11 @@ class Dashboard(Gtk.Window):
             self.alias_tool.append_text(tool)
         self.alias_tool.set_active(0)
         plugins.pack_start(self.alias_tool, False, False, 0)
+        self.alias_select = Gtk.ComboBoxText()
+        plugins.pack_start(self.alias_select, False, False, 0)
+        self.alias_select.connect("changed", self.select_alias)
+        self.button(plugins, "Nạp danh sách alias và quyền", lambda: self.read_metadata("--plugin-json", self.show_aliases))
+        self.button(plugins, "Xem trước alias (không lưu)", lambda: self.run([AGENT, "--plugin-preview", self.alias_entry.get_text().strip(), self.alias_tool.get_active_text()], output=self.tool_result))
         self.button(plugins, "Thêm / sửa alias", lambda: self.run([AGENT, "--plugin-set", self.alias_entry.get_text().strip(), self.alias_tool.get_active_text()], output=self.tool_result))
         self.button(plugins, "Xóa alias", lambda: self.run([AGENT, "--plugin-remove", self.alias_entry.get_text().strip()], output=self.tool_result))
 
@@ -849,6 +859,71 @@ class Dashboard(Gtk.Window):
         app = self.local_apps[index]
         support = "file" if app.supports_files() else ("URI" if app.supports_uris() else "không khai báo")
         self.app_detail.set_text(app.get_display_name() + " | Desktop ID: " + (app.get_id() or "không rõ") + "\n" + (app.get_description() or "Không có mô tả")[:250] + "\nWorkspace: " + support + " | Chưa xác minh API điều phối.")
+
+    def read_metadata(self, command, callback, timeout=8):
+        if self.busy or self.closing:
+            return
+        self.set_busy(True)
+        def worker():
+            try:
+                data = json.loads(subprocess.check_output([AGENT, command], text=True, timeout=timeout, stderr=subprocess.DEVNULL))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                data = None
+            GLib.idle_add(self.receive_metadata, callback, data)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def receive_metadata(self, callback, data):
+        if self.closing:
+            return False
+        self.set_busy(False)
+        if data is None:
+            self.notice.set_text("Không đọc được metadata.")
+        else:
+            callback(data)
+        return False
+
+    def show_mcp_config(self, data):
+        if data.get("port") is not None:
+            self.mcp_port.set_value(data["port"])
+        last = data.get("last_probe")
+        text = ("Bật" if data.get("enabled") else "Tắt") + " | chỉ metadata"
+        if last:
+            text += "\nLần kiểm tra: " + time.strftime("%d/%m %H:%M:%S", time.localtime(last["at"])) + " | " + ("thành công" if last["success"] else "thất bại") + " | " + str(last["elapsed_ms"]) + " ms"
+        else:
+            text += "\nChưa có kết quả kiểm tra."
+        self.mcp_result.set_text(text)
+
+    def show_mcp_tools(self, data):
+        self.mcp_select.remove_all()
+        rows = data.get("tools", [])
+        for row in rows:
+            self.mcp_select.append(row["name"], row["name"] + (" | hiển thị" if row["visible"] else " | ẩn"))
+        self.mcp_result.set_text("MCP: " + data["state"] + " | " + data["protocol"] + " | " + str(len(rows)) + " tools. Không thực thi.")
+
+    def reset_mcp_visibility(self):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Đặt lại toàn bộ quyền hiển thị MCP?")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self.mcp_select.remove_all()
+            self.run([AGENT, "--mcp-reset-visibility"], output=self.mcp_result)
+
+    def show_aliases(self, data):
+        self.alias_select.remove_all()
+        self.alias_rows = {row["alias"]: row for row in data["aliases"]}
+        for alias, row in self.alias_rows.items():
+            enabled = row["global_enabled"] and row["tool_allowed"]
+            self.alias_select.append(alias, alias + " → " + row["tool"] + (" | ON" if enabled else " | OFF"))
+        self.tool_result.set_text("Schema " + str(data["schema_version"]) + " | " + str(len(self.alias_rows)) + " alias")
+
+    def select_alias(self, widget):
+        alias = widget.get_active_id()
+        row = getattr(self, "alias_rows", {}).get(alias)
+        if row:
+            self.alias_entry.set_text(alias)
+            tools = ("STATUS", "CPU", "RAM", "SWAP", "BATTERY", "TEMP", "LOAD", "UPTIME")
+            if row["tool"] in tools:
+                self.alias_tool.set_active(tools.index(row["tool"]))
 
     def select_task_id(self, widget):
         value = widget.get_active_id()

@@ -97,6 +97,10 @@ jobs:
           target/debug/agent-v --backup-check "$backup"
           target/debug/agent-v --read-local "check cpu and ram"
           target/debug/agent-v --data-check
+          target/debug/agent-v --plugin-preview /p_cpu CPU
+          target/debug/agent-v --plugin-set /p_cpu CPU
+          target/debug/agent-v --plugin-json
+          target/debug/agent-v --plugin-remove /p_cpu
       - name: Local MCP integration test
         run: python3 scripts/test-mcp-local.py
       - name: Local service integration test

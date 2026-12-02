@@ -101,13 +101,13 @@ async fn main() -> std::process::ExitCode {
     if matches!(arg.as_deref(),Some("--alert-settings"|"--alert-set"|"--alert-events")){
         return match metrics::command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Không đọc hoặc lưu được cảnh báo.");std::process::ExitCode::FAILURE}};
     }
-    if matches!(arg.as_deref(),Some("--mcp-config"|"--mcp-disable"|"--mcp-status"|"--mcp-probe"|"--mcp-visible"|"--mcp-tool-visible")){
+    if matches!(arg.as_deref(),Some("--mcp-config-json"|"--mcp-reset-visibility"|"--mcp-config"|"--mcp-disable"|"--mcp-status"|"--mcp-probe"|"--mcp-visible"|"--mcp-tool-visible")){
         return match mcp::command(&args).await{Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("MCP: kết nối hoặc cấu hình không hợp lệ; kiểm tra server cục bộ.");std::process::ExitCode::FAILURE}};
     }
     if matches!(arg.as_deref(),Some("--schedule-edit"|"--task-edit"|"--task-detail"|"--conversation-page"|"--conversation-delete"|"--backup-delete"|"--schedule-json"|"--data-inventory"|"--backup-list"|"--backup-check"|"--schedule-pause"|"--schedule-resume"|"--data-check"|"--queue-json"|"--policy-json"|"--aliases"|"--aliases-status"|"--plan-preview"|"--plan-add"|"--conversation-summary"|"--task-progress"|"--task-after"|"--task-pause"|"--task-resume"|"--memory-status"|"--data-import-legacy"|"--legacy-history"|"--data-restore-history"|"--conversation"|"--conversation-search"|"--conversation-clear"|"--transcript"|"--response-style"|"--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
         return match store::command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Lệnh dữ liệu/tác vụ thất bại. Kiểm tra tham số, quyền file và docs/REQUIREMENTS.md.");std::process::ExitCode::FAILURE}};
     }
-    if matches!(arg.as_deref(),Some("--plugin-check"|"--plugin-set"|"--plugin-remove")){
+    if matches!(arg.as_deref(),Some("--plugin-json"|"--plugin-preview"|"--plugin-check"|"--plugin-set"|"--plugin-remove")){
         return match engine::plugin_command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
     }
     if arg.as_deref()==Some("--gpt-status"){

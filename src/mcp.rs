@@ -2,17 +2,22 @@
 use reqwest::{Client,Response,header::{ACCEPT,HeaderValue},redirect::Policy};
 use rusqlite::{params,Connection,OptionalExtension};
 use serde_json::{json,Value};
-use std::time::Duration;
+use std::time::{Duration,Instant,SystemTime,UNIX_EPOCH};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 const VERSION:&str="2025-11-25";
 fn init(db:&Connection)->Result<()>{
- db.execute_batch("CREATE TABLE IF NOT EXISTS mcp_local(id INTEGER PRIMARY KEY CHECK(id=1),port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),enabled INTEGER NOT NULL CHECK(enabled IN (0,1))); CREATE TABLE IF NOT EXISTS mcp_visibility(name TEXT PRIMARY KEY,visible INTEGER NOT NULL CHECK(visible IN (0,1)));")?;Ok(())
+ db.execute_batch("CREATE TABLE IF NOT EXISTS mcp_local(id INTEGER PRIMARY KEY CHECK(id=1),port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),enabled INTEGER NOT NULL CHECK(enabled IN (0,1))); CREATE TABLE IF NOT EXISTS mcp_visibility(name TEXT PRIMARY KEY,visible INTEGER NOT NULL CHECK(visible IN (0,1))); CREATE TABLE IF NOT EXISTS mcp_last_probe(id INTEGER PRIMARY KEY CHECK(id=1),port INTEGER NOT NULL,at INTEGER NOT NULL,success INTEGER NOT NULL,elapsed_ms INTEGER NOT NULL);")?;Ok(())
 }
 fn valid_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))}
 fn display(s:&str)->String{s.chars().filter(|c|!c.is_control()).take(120).collect()}
 fn endpoint(port:u16)->String{format!("http://127.0.0.1:{port}/mcp")}
 fn configured(db:&Connection)->Result<Option<(u16,bool)>>{
  Ok(db.query_row("SELECT port,enabled FROM mcp_local WHERE id=1",[],|r|Ok((r.get::<_,u16>(0)?,r.get::<_,i64>(1)?==1))).optional()?)
+}
+fn config_json(db:&Connection)->Result<String>{
+ let config=configured(db)?;
+ let last=db.query_row("SELECT port,at,success,elapsed_ms FROM mcp_last_probe WHERE id=1",[],|r|Ok(json!({"port":r.get::<_,u16>(0)?,"at":r.get::<_,i64>(1)?,"success":r.get::<_,i64>(2)?==1,"elapsed_ms":r.get::<_,i64>(3)?}))).optional()?;
+ Ok(json!({"port":config.map(|c|c.0),"enabled":config.is_some_and(|c|c.1),"last_probe":last,"execution_allowed":false}).to_string())
 }
 fn response_result(v:Value,id:u64)->Result<Value>{
  if v["jsonrpc"]!="2.0"||v["id"].as_u64()!=Some(id)||v.get("error").is_some(){return Err("MCP trả phản hồi không hợp lệ hoặc báo lỗi".into());}
@@ -103,15 +108,23 @@ pub async fn command(args:&[String])->Result<String>{
   ["--mcp-config",port]=>{
    let port:u16=port.parse()?;if port==0{return Err("Port không hợp lệ".into());}
    let tx=db.unchecked_transaction()?;
-   if configured(&tx)?.map(|v|v.0)!=Some(port){tx.execute("DELETE FROM mcp_visibility",[])?;}
+   if configured(&tx)?.map(|v|v.0)!=Some(port){tx.execute("DELETE FROM mcp_visibility",[])?;tx.execute("DELETE FROM mcp_last_probe",[])?;}
    tx.execute("INSERT INTO mcp_local VALUES(1,?1,1) ON CONFLICT(id) DO UPDATE SET port=excluded.port,enabled=1",[port])?;
    tx.commit()?;Ok(format!("Đã bật cấu hình MCP metadata: {}",endpoint(port)))
   }
-  ["--mcp-disable"]=>{db.execute("UPDATE mcp_local SET enabled=0 WHERE id=1",[])?;Ok("Đã tắt kết nối MCP".into())}
+  ["--mcp-config-json"]=>config_json(&db),
+  ["--mcp-reset-visibility"]=>{db.execute("DELETE FROM mcp_visibility",[])?;Ok("Đã xóa mọi quyền hiển thị MCP.".into())}
+  ["--mcp-disable"]=>{let tx=db.unchecked_transaction()?;tx.execute("UPDATE mcp_local SET enabled=0 WHERE id=1",[])?;tx.execute("DELETE FROM mcp_last_probe",[])?;tx.commit()?;Ok("Đã tắt kết nối MCP".into())}
   ["--mcp-status"]=>Ok(match configured(&db)?{Some((port,on))=>format!("{} | {} | chỉ metadata; không thực thi",endpoint(port),if on{"ENABLED"}else{"DISABLED"}),None=>"Chưa cấu hình MCP".into()}),
   ["--mcp-probe"]|["--mcp-visible"]=>{
    let (port,true)=configured(&db)?.ok_or("Chưa cấu hình MCP")? else{return Err("MCP đang tắt".into());};
-   tokio::time::timeout(Duration::from_secs(20),probe(&db,port,args[0]=="--mcp-visible")).await.map_err(|_|"MCP hết thời gian")?
+   let started=Instant::now();
+   let result=match tokio::time::timeout(Duration::from_secs(20),probe(&db,port,args[0]=="--mcp-visible")).await{Ok(v)=>v,Err(_)=>Err("MCP hết thời gian".into())};
+   let tx=db.unchecked_transaction()?;
+   if configured(&tx)?!=Some((port,true)){return Err("Cấu hình MCP đã thay đổi trong lúc kiểm tra".into());}
+   let at=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+   tx.execute("INSERT INTO mcp_last_probe VALUES(1,?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET port=excluded.port,at=excluded.at,success=excluded.success,elapsed_ms=excluded.elapsed_ms",params![port,at,result.is_ok() as i64,started.elapsed().as_millis() as i64])?;
+   tx.commit()?;result
   }
   ["--mcp-tool-visible",name,mode] if valid_name(name)&&matches!(*mode,"on"|"off")=>{
    if !configured(&db)?.is_some_and(|(_,on)|on){return Err("MCP chưa bật".into());}

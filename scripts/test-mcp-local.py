@@ -51,12 +51,16 @@ with tempfile.TemporaryDirectory() as home:
         assert all_tools["state"] == "CONNECTED_METADATA"
         assert len(all_tools["tools"]) == 2
         assert not all_tools["execution_allowed"]
+        config = json.loads(run("--mcp-config-json"))
+        assert config["port"] == server.server_port and config["last_probe"]["success"]
         assert all(not t["visible"] for t in all_tools["tools"])
         run("--mcp-tool-visible", "read_status", "on")
         visible = json.loads(run("--mcp-visible"))
         assert [t["name"] for t in visible["tools"]] == ["read_status"]
         assert not visible["tools"][0]["execution_allowed"]
+        run("--mcp-reset-visibility")
         run("--mcp-disable")
+        assert json.loads(run("--mcp-config-json"))["last_probe"] is None
         before = len(calls)
         run("--mcp-probe", success=False)
         assert len(calls) == before
