@@ -80,8 +80,54 @@ pub fn uptime() -> String {
     }
 }
 
+fn parse_temperature(raw: &str) -> Option<f64> {
+    let value = raw.trim().parse::<i64>().ok()?;
+    if !(-40000..=150000).contains(&value) { return None; }
+    Some(value as f64 / 1000.0)
+}
+
+pub fn temperature() -> String {
+    let Ok(entries) = fs::read_dir("/sys/class/thermal") else {
+        return "Nhiệt độ CPU: không khả dụng".into();
+    };
+    let mut max: Option<f64> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("thermal_zone") { continue; }
+        let Some(kind) = read_trim(&path.join("type")) else { continue; };
+        if !matches!(kind.as_str(), "x86_pkg_temp" | "cpu_thermal" | "cpu-thermal") { continue; }
+        let Some(value) = read_trim(&path.join("temp")).and_then(|v| parse_temperature(&v)) else { continue; };
+        max = Some(max.map_or(value, |old| old.max(value)));
+    }
+    match max {
+        Some(value) => format!("Nhiệt độ CPU: {value:.1}°C"),
+        None => "Nhiệt độ CPU: không phát hiện cảm biến phù hợp".into(),
+    }
+}
+
+fn parse_load(raw: &str) -> Option<[f64; 3]> {
+    let mut fields = raw.split_whitespace();
+    let numbers = [
+        fields.next()?.parse::<f64>().ok()?,
+        fields.next()?.parse::<f64>().ok()?,
+        fields.next()?.parse::<f64>().ok()?,
+    ];
+    if numbers.iter().all(|n| n.is_finite() && *n >= 0.0) {
+        Some(numbers)
+    } else {
+        None
+    }
+}
+
+pub fn load() -> String {
+    match fs::read_to_string("/proc/loadavg").ok().and_then(|v| parse_load(&v)) {
+        Some([a,b,c]) => format!("Load average (1/5/15 phút): {a:.2} / {b:.2} / {c:.2}"),
+        None => "Load average: không khả dụng".into(),
+    }
+}
+
 pub async fn status() -> String {
-    format!("Laptop — tổng quan\n{}\n{}\n{}\n{}", cpu().await,memory(),battery(),uptime())
+    format!("Laptop — tổng quan\n{}\n{}\n{}\n{}\n{}\n{}", cpu().await,memory(),battery(),temperature(),load(),uptime())
 }
 
 #[cfg(test)]
@@ -89,6 +135,10 @@ mod tests {
     use super::*;
     #[test]
     fn linux_counters() {
+        assert_eq!(parse_temperature("55000\n"), Some(55.0));
+        assert_eq!(parse_temperature("999999"), None);
+        assert_eq!(parse_load("0.50 1.00 2.50 1/20 42"), Some([0.5,1.0,2.5]));
+        assert_eq!(parse_load("NaN 1 2"), None);
         assert_eq!(mem_field("MemTotal: 1024 kB\nMemAvailable: 512 kB","MemAvailable"),Some(512));
         assert_eq!(cpu_ticks("cpu 10 2 3 20 1 1 1 2 10 2"),Some((40,21)));
         assert_eq!(cpu_ticks("invalid"),None);

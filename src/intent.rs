@@ -1,9 +1,9 @@
 #[derive(Debug, PartialEq, Eq)]
 pub enum Intent {
-    Help, Status, Memory, Cpu, Battery, Uptime, Unknown,
+    Help, Status, Memory, Cpu, Battery, Uptime, Temperature, Load, Unknown,
 }
 
-pub const HELP: &str = "Agent V — giám sát laptop\n/status — Tổng quan\n/ram — RAM\n/cpu — CPU\n/battery — Pin\n/uptime — Thời gian hoạt động\n/help — Trợ giúp\nCó thể nhắn: kiểm tra máy, máy còn bao nhiêu pin, kiểm tra ram.";
+pub const HELP: &str = "Agent V — giám sát laptop\n/status — Tổng quan\n/ram — RAM\n/cpu — CPU\n/battery — Pin\n/uptime — Thời gian hoạt động\n/temp — Nhiệt độ CPU\n/load — Tải hệ thống\n/help — Trợ giúp\nCó thể nhắn: kiểm tra máy, máy còn bao nhiêu pin, kiểm tra ram.";
 
 pub fn parse(text: &str) -> Intent {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
@@ -15,6 +15,8 @@ pub fn parse(text: &str) -> Intent {
         "/cpu" | "kiểm tra cpu" => Intent::Cpu,
         "/battery" | "máy còn bao nhiêu pin" | "kiểm tra pin" => Intent::Battery,
         "/uptime" | "máy chạy bao lâu rồi" => Intent::Uptime,
+        "/temp" | "kiểm tra nhiệt độ" | "máy có nóng không" | "nhiệt độ cpu" => Intent::Temperature,
+        "/load" | "tải hệ thống" => Intent::Load,
         _ => Intent::Unknown,
     }
 }
@@ -27,6 +29,8 @@ mod tests {
         assert_eq!(parse("/status"), Intent::Status);
         assert_eq!(parse("  MÁY CÒN BAO NHIÊU PIN? "), Intent::Battery);
         assert_eq!(parse("kiểm tra   ram"), Intent::Memory);
+        assert_eq!(parse("máy có nóng không?"), Intent::Temperature);
+        assert_eq!(parse("/load"), Intent::Load);
     }
     #[test]
     fn unknown_never_becomes_action() {

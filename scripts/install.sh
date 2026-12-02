@@ -2,9 +2,22 @@
 set -eu
 cd "$(dirname "$0")/.."
 umask 077
-cargo build --release
+case "${1:-}" in
+    --prebuilt)
+        test -f ./agent-v || { echo 'Không tìm thấy binary ./agent-v' >&2; exit 1; }
+        binary=./agent-v
+        ;;
+    "")
+        cargo build --release
+        binary=target/release/agent-v
+        ;;
+    *)
+        echo 'Usage: scripts/install.sh [--prebuilt]' >&2
+        exit 2
+        ;;
+esac
 mkdir -p "$HOME/.local/bin" "$HOME/.config/agent-v" "$HOME/.config/systemd/user"
-install -m 755 target/release/agent-v "$HOME/.local/bin/agent-v"
+install -m 755 "$binary" "$HOME/.local/bin/agent-v"
 install -m 644 systemd/agent-v.service "$HOME/.config/systemd/user/agent-v.service"
 if [ ! -e "$HOME/.config/agent-v/telegram.env" ]; then
     install -m 600 config/telegram.env.example "$HOME/.config/agent-v/telegram.env"

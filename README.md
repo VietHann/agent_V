@@ -6,12 +6,14 @@ Trợ lý Telegram cá nhân cho Ubuntu, ưu tiên Rust nhẹ, tiếng Việt v�
 
 - Telegram HTTPS long polling; không cần VPS, webhook hoặc inbound port.
 - Chỉ nhận tin nhắn trực tiếp từ Telegram ID được cấu hình; bỏ qua tin chuyển tiếp, nhóm, bot khác và tin cũ hơn 180 giây.
-- CPU, RAM, pin và uptime qua procfs/sysfs; không gửi danh sách process, file cá nhân hoặc màn hình.
+- CPU, RAM, pin, nhiệt độ CPU, load average và uptime qua procfs/sysfs; không gửi danh sách process, file cá nhân hoặc màn hình.
 - Lệnh tiếng Việt theo danh sách cố định; yêu cầu ngoài danh sách không thực thi.
 - Systemd user service tự khởi động sau đăng nhập khi được bật, tự phục hồi lỗi và mất mạng.
 - Unit tests cho phân loại, xác thực và bộ đếm Linux.
 
 ## Cài đặt
+
+Có thể tải bản dựng x86_64 từ [GitHub Actions](https://github.com/VietHann/agent_V/actions) sau khi CI thành công. Giải nén ZIP artifact, kiểm tra checksum, giải nén tar.gz rồi vào thư mục `agent-v-linux-x86_64` và chạy `sh scripts/install.sh --prebuilt`. Xem [CI.md](docs/CI.md).
 
 Yêu cầu Ubuntu/Linux, Rust stable và Cargo. Đọc mã nguồn trước khi chạy. Không chạy bằng sudo.
 
@@ -42,6 +44,8 @@ Không đưa token lên GitHub, Telegram chat hoặc nhật ký. Không dùng bo
 | /ram | RAM |
 | /battery | Pin |
 | /uptime | Thời gian hoạt động |
+| /temp | Nhiệt độ CPU |
+| /load | Load average |
 
 Ví dụ: "kiểm tra máy", "máy còn bao nhiêu pin?", "kiểm tra ram".
 

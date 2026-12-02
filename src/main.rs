@@ -23,6 +23,8 @@ async fn reply(text: &str) -> String {
         Intent::Cpu => health::cpu().await,
         Intent::Battery => health::battery(),
         Intent::Uptime => health::uptime(),
+        Intent::Temperature => health::temperature(),
+        Intent::Load => health::load(),
         Intent::Unknown => "Chưa hỗ trợ yêu cầu này. Dùng /help để xem chức năng.".into(),
     }
 }
