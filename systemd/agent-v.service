@@ -1,0 +1,15 @@
+[Unit]
+Description=Agent V personal laptop health assistant
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/agent-v
+EnvironmentFile=%h/.config/agent-v/telegram.env
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,6 @@
+/target/
+.env
+*.env
+!config/telegram.env.example
+*.token
+credentials.json
