@@ -6,6 +6,7 @@ mod update;
 mod engine;
 mod tasks;
 mod discovery;
+mod store;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use intent::Intent;
@@ -59,17 +60,18 @@ async fn run(bot: Bot, owner: i64) {
                     let Some(text) = message.text else { continue };
                     if text.len() > 2048 { continue; }
                     let plan=resolve(&text,&mut last_ai,&memory,&plugins).await;
-                    let (response,id,menu)=match plan{
-                        Ok(plan) if !plan.is_empty()=>{
+                    let (response,id,menu,observed)=match plan{
+                        Ok(plan) if !plan.is_empty() && store::permitted(&plan)=>{
                             let id=journal.as_mut().map(|j|j.start(&plan));
                             let response=engine::execute(&plan).await;
                             memory.remember(&plan);
-                            (response,id,plan==vec![Intent::Help])
+                            (response,id,plan==vec![Intent::Help],plan)
                         }
-                        Ok(_)=>("Chưa hỗ trợ yêu cầu này. Dùng /help.".into(),None,false),
-                        Err(e)=>(e,None,false),
+                        Ok(_)=>("Yêu cầu không được hỗ trợ hoặc tool bị tắt. Dùng /help.".into(),None,false,Vec::new()),
+                        Err(e)=>(e,None,false,Vec::new()),
                     };
                     let delivered=bot.send(owner,&response,menu).await.is_ok();
+                    if !observed.is_empty(){store::observe(&observed,delivered);}
                     if !delivered{eprintln!("Không gửi được phản hồi Telegram.");}
                     if let (Some(j),Some(id))=(journal.as_mut(),id){j.finish(&id,delivered);}
                 }
@@ -85,7 +87,11 @@ async fn run(bot: Bot, owner: i64) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
-    let arg = std::env::args().nth(1);
+    let args:Vec<String>=std::env::args().skip(1).collect();
+    let arg = args.first().cloned();
+    if matches!(arg.as_deref(),Some("--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
+        return match store::command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Lệnh dữ liệu/tác vụ thất bại. Kiểm tra tham số, quyền file và docs/REQUIREMENTS.md.");std::process::ExitCode::FAILURE}};
+    }
     if let Some(command @ ("--gpt-login" | "--gpt-models" | "--gpt-logout" | "--gpt-check")) = arg.as_deref() {
         return match chatgpt::local_command(command).await {
             Ok(()) => std::process::ExitCode::SUCCESS,
@@ -153,6 +159,7 @@ async fn main() -> std::process::ExitCode {
     eprintln!("Agent V đang chạy; chế độ giám sát chỉ đọc.");
     tokio::select! {
         _ = run(bot, owner) => {},
+        _ = store::worker() => {},
         _ = tokio::signal::ctrl_c() => {},
         _ = terminate.recv() => {},
     }

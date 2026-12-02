@@ -122,3 +122,7 @@ Phiên bản 1.0.0 là bản phát hành phạm vi giám sát, chưa được ch
 ## Tự nhận diện ứng dụng
 
 `agent-v --integrations` tự quét PATH, ~/.local/bin, ~/.cargo/bin, ~/.npm-global/bin, ~/bin, /usr/local/bin, /usr/bin, /snap/bin và các bản Node trong ~/.nvm/versions/node. Không thực thi binary được phát hiện và không gửi đường dẫn sang Telegram/GPT. GUI tự quét khi mở và có nút quét lại. AGY CLI, AGY Lab và Codex CLI được phân biệt. Phát hiện đường dẫn không có nghĩa đã kết nối API hoặc xác minh version/capability. CLI và GUI vẫn không có adapter gửi prompt từ xa.
+
+## Hướng phát triển đã chốt (Unreleased)
+
+Xem [yêu cầu và nghiệm thu](docs/REQUIREMENTS.md). Bản phát triển thêm SQLite queue cho tác vụ giám sát cục bộ, quyền tool, metadata history, retention, backup/export. Không thay thế bản release hiện hành; chưa phát hành.

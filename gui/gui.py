@@ -176,6 +176,46 @@ class Dashboard(Gtk.Window):
         tasks.pack_start(self.task_result, False, False, 0)
         self.button(tasks, "Làm mới lịch sử", lambda: self.run([AGENT, "--tasks"], output=self.task_result))
 
+        self.label(tasks, "Hàng đợi cục bộ: tool chỉ đọc, chạy khi service hoạt động. Delay tính bằng giây.")
+        self.queue_plan = Gtk.ComboBoxText()
+        for tool in ("STATUS", "CPU", "RAM", "SWAP", "BATTERY", "TEMP", "LOAD", "UPTIME"):
+            self.queue_plan.append_text(tool)
+        self.queue_plan.set_active(0)
+        tasks.pack_start(self.queue_plan, False, False, 0)
+        self.queue_delay = Gtk.SpinButton.new_with_range(0, 2592000, 1)
+        tasks.pack_start(self.queue_delay, False, False, 0)
+        self.queue_priority = Gtk.SpinButton.new_with_range(0, 9, 1)
+        self.queue_priority.set_value(5)
+        tasks.pack_start(self.queue_priority, False, False, 0)
+        self.label(tasks, "Delay (giây) và ưu tiên (0–9) ở hai ô trên. Tối đa 2 lần thử.")
+        self.button(tasks, "Thêm tác vụ giám sát", lambda: self.run([AGENT, "--task-add", self.queue_plan.get_active_text(), str(self.queue_delay.get_value_as_int()), str(self.queue_priority.get_value_as_int()), "2"], output=self.task_result))
+        self.button(tasks, "Xem hàng đợi và kết quả", lambda: self.run([AGENT, "--queue"], output=self.task_result))
+        self.task_id = Gtk.Entry(placeholder_text="ID đầy đủ của tác vụ")
+        tasks.pack_start(self.task_id, False, False, 0)
+        self.button(tasks, "Hủy tác vụ", lambda: self.run([AGENT, "--task-cancel", self.task_id.get_text().strip()], output=self.task_result))
+        self.button(tasks, "Thử lại tác vụ thất bại", lambda: self.run([AGENT, "--task-retry", self.task_id.get_text().strip()], output=self.task_result))
+
+        data = self.page(stack, "data", "Dữ liệu & quyền")
+        self.data_result = Gtk.Label(label="SQLite cục bộ; chỉ lưu lịch sử metadata công cụ, không lưu prompt.", xalign=0)
+        self.data_result.set_selectable(True)
+        self.data_result.set_line_wrap(True)
+        data.pack_start(self.data_result, False, False, 0)
+        for title, args in [("Tóm tắt lịch sử", ["--history"]), ("Bật lưu lịch sử", ["--memory", "on"]), ("Tắt lưu lịch sử", ["--memory", "off"]), ("Xuất JSON cục bộ", ["--data-export"]), ("Sao lưu SQLite", ["--data-backup"]), ("Danh sách quyền tool", ["--policy"])]:
+            self.button(data, title, lambda a=args: self.run([AGENT]+a, output=self.data_result))
+        self.button(data, "Xóa lịch sử metadata", self.clear_memory)
+        self.retention = Gtk.SpinButton.new_with_range(1, 365, 1)
+        self.retention.set_value(30)
+        self.label(data, "Thời gian lưu (ngày); thay đổi sẽ dọn bản ghi hết hạn.")
+        data.pack_start(self.retention, False, False, 0)
+        self.button(data, "Áp dụng retention", lambda: self.run([AGENT, "--data-prune", str(self.retention.get_value_as_int())], output=self.data_result))
+        self.policy_tool = Gtk.ComboBoxText()
+        for tool in ("STATUS", "CPU", "RAM", "SWAP", "BATTERY", "TEMP", "LOAD", "UPTIME"):
+            self.policy_tool.append_text(tool)
+        self.policy_tool.set_active(0)
+        data.pack_start(self.policy_tool, False, False, 0)
+        self.button(data, "Cho phép tool đã chọn", lambda: self.run([AGENT, "--policy-set", self.policy_tool.get_active_text(), "on"], output=self.data_result))
+        self.button(data, "Tắt tool đã chọn", lambda: self.run([AGENT, "--policy-set", self.policy_tool.get_active_text(), "off"], output=self.data_result))
+
         plugins = self.page(stack, "plugins", "Plugins")
         self.tool_result = Gtk.Label(label="Tool registry chỉ đọc", xalign=0)
         self.tool_result.set_selectable(True)
@@ -214,6 +254,13 @@ class Dashboard(Gtk.Window):
         except (OSError, ValueError):
             self.config_ok = False
             self.notice.set_text("Không đọc được cấu hình an toàn. Kiểm tra quyền file và định dạng tại máy.")
+
+    def clear_memory(self):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Xóa lịch sử metadata công cụ? Bản sao lưu cũ không bị xóa.")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self.run([AGENT, "--memory-clear"], output=self.data_result)
 
     def on_page_changed(self, stack, _param):
         if stack.get_visible_child_name() == "about" and not self.busy:

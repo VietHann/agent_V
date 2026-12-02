@@ -91,6 +91,7 @@ jobs:
           target/release/agent-v --about | grep -F 'Kênh: Release candidate'
           target/release/agent-v --tools
           target/release/agent-v --integrations
+          HOME="$(mktemp -d)" target/release/agent-v --queue
           HOME="$(mktemp -d)" target/release/agent-v --tasks
           HOME="$(mktemp -d)" target/release/agent-v --plugins
       - name: Package

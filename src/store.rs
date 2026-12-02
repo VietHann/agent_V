@@ -1,0 +1,203 @@
+//! Private SQLite storage and a bounded local health-task queue.
+use crate::{engine,intent::Intent};
+use rusqlite::{params,Connection,OptionalExtension,TransactionBehavior};
+use serde::Serialize;
+use std::{fs,io::Write,os::unix::fs::{DirBuilderExt,OpenOptionsExt,PermissionsExt},path::{Path,PathBuf},time::{Duration,SystemTime,UNIX_EPOCH}};
+type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
+const SCHEMA:&str=r#"
+CREATE TABLE IF NOT EXISTS jobs(
+ id TEXT PRIMARY KEY, plan TEXT NOT NULL, priority INTEGER NOT NULL,
+ due INTEGER NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('QUEUED','RUNNING','DONE','FAILED','CANCELLED')),
+ attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
+ result TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state,due,priority);
+CREATE TABLE IF NOT EXISTS policy(tool TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, plan TEXT NOT NULL, delivered INTEGER NOT NULL);
+INSERT OR IGNORE INTO settings VALUES('retention_days',30),('memory_enabled',1);
+"#;
+fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64}
+fn private_dir()->Result<PathBuf>{
+ let home=std::env::var_os("HOME").ok_or("Thiếu HOME")?;
+ let dir=Path::new(&home).join(".local/state/agent-v");
+ fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+ let m=fs::symlink_metadata(&dir)?;
+ if !m.is_dir() || m.permissions().mode()&0o077!=0{return Err("Thư mục dữ liệu phải có quyền 0700".into());}
+ Ok(dir)
+}
+fn private_file(path:&Path)->Result<()>{
+ match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path){
+  Ok(_)=>{},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into()),
+ }
+ let m=fs::symlink_metadata(path)?;
+ if !m.is_file()||m.permissions().mode()&0o077!=0{return Err("File dữ liệu phải là file thường, quyền 0600".into());}
+ Ok(())
+}
+fn open()->Result<Connection>{
+ let path=private_dir()?.join("agent-v.sqlite3");private_file(&path)?;
+ let db=Connection::open(path)?;
+ db.busy_timeout(Duration::from_secs(3))?;
+ db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+ db.execute_batch(SCHEMA)?;Ok(db)
+}
+fn encode(items:&[Intent])->String{items.iter().map(|i|engine::name(*i)).collect::<Vec<_>>().join(",")}
+fn allowed(db:&Connection,items:&[Intent])->Result<bool>{
+ if items.is_empty(){return Ok(false);}
+ let mut names=items.iter().map(|i|engine::name(*i)).collect::<Vec<_>>();
+ if names.contains(&"STATUS"){names.extend(["CPU","RAM","SWAP","BATTERY","TEMP","LOAD","UPTIME"]);}
+ for name in names{
+  let enabled=db.query_row("SELECT enabled FROM policy WHERE tool=?1",[name],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(1);
+  if enabled!=1 || name=="UNKNOWN"{return Ok(false);}
+ }
+ Ok(true)
+}
+pub fn permitted(items:&[Intent])->bool{open().and_then(|db|allowed(&db,items)).unwrap_or(false)}
+fn setting(db:&Connection,key:&str)->Result<i64>{Ok(db.query_row("SELECT value FROM settings WHERE key=?1",[key],|r|r.get(0))?)}
+fn prune(db:&Connection)->Result<()>{
+ let cutoff=now()-setting(db,"retention_days")?.clamp(1,365)*86400;
+ db.execute("DELETE FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') AND updated<?1",[cutoff])?;
+ db.execute("DELETE FROM observations WHERE at<?1",[cutoff])?;
+ db.execute("DELETE FROM observations WHERE id IN (SELECT id FROM observations ORDER BY id DESC LIMIT -1 OFFSET 2000)",[])?;
+ db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') ORDER BY updated DESC LIMIT -1 OFFSET 2000)",[])?;
+ Ok(())
+}
+pub fn observe(items:&[Intent],delivered:bool){
+ let outcome=(||->Result<()>{
+  let db=open()?;
+  if setting(&db,"memory_enabled")?==1 && !items.contains(&Intent::Help){
+   db.execute("INSERT INTO observations(at,plan,delivered) VALUES(?1,?2,?3)",params![now(),encode(items),delivered as i64])?;
+   prune(&db)?;
+  }Ok(())
+ })();
+ if outcome.is_err(){eprintln!("Không lưu được lịch sử tool SQLite.");}
+}
+#[derive(Serialize)]
+struct Job{ id:String,plan:String,priority:i64,due:i64,state:String,attempts:i64,max_attempts:i64,result:String }
+fn jobs(db:&Connection,limit:i64)->Result<Vec<Job>>{
+ let mut q=db.prepare("SELECT id,plan,priority,due,state,attempts,max_attempts,result FROM jobs ORDER BY created DESC,rowid DESC LIMIT ?1")?;
+ let rows=q.query_map([limit],|r|Ok(Job{id:r.get(0)?,plan:r.get(1)?,priority:r.get(2)?,due:r.get(3)?,state:r.get(4)?,attempts:r.get(5)?,max_attempts:r.get(6)?,result:r.get(7)?}))?;
+ Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+fn enqueue(db:&mut Connection,plan:&str,delay:i64,priority:i64,max_attempts:i64)->Result<String>{
+ let items=engine::plan(plan);
+ if items.is_empty()||items.contains(&Intent::Help){return Err("Chỉ chấp nhận 1–3 tool giám sát đã đăng ký".into());}
+ if !(0..=2592000).contains(&delay)||!(0..=9).contains(&priority)||!(1..=3).contains(&max_attempts){return Err("Delay 0–2592000 giây, priority 0–9, attempts 1–3".into());}
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ if !allowed(&tx,&items)?{return Err("Tool bị tắt theo chính sách".into());}
+ let count:i64=tx.query_row("SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')",[],|r|r.get(0))?;
+ if count>=100{return Err("Hàng đợi đã đầy".into());}
+ let id=uuid::Uuid::new_v4().to_string();let t=now();
+ tx.execute("INSERT INTO jobs(id,plan,priority,due,created,updated,state,max_attempts) VALUES(?1,?2,?3,?4,?5,?5,'QUEUED',?6)",params![id,encode(&items),priority,t+delay,t,max_attempts])?;
+ tx.commit()?;Ok(id)
+}
+fn claim(db:&mut Connection,t:i64)->Result<Option<Job>>{
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ // An expired lease can be recovered only for the same bounded read-only plan.
+ tx.execute("UPDATE jobs SET state=CASE WHEN attempts<max_attempts THEN 'QUEUED' ELSE 'FAILED' END, updated=?1, result='Tác vụ gián đoạn' WHERE state='RUNNING' AND updated<?2",params![t,t-60])?;
+ let job=tx.query_row("SELECT id,plan,priority,due,state,attempts,max_attempts,result FROM jobs WHERE state='QUEUED' AND due<=?1 ORDER BY priority DESC,due,created,rowid LIMIT 1",[t],|r|Ok(Job{id:r.get(0)?,plan:r.get(1)?,priority:r.get(2)?,due:r.get(3)?,state:r.get(4)?,attempts:r.get(5)?,max_attempts:r.get(6)?,result:r.get(7)?})).optional()?;
+ let job=if let Some(mut j)=job{
+  tx.execute("UPDATE jobs SET state='RUNNING',attempts=attempts+1,updated=?1 WHERE id=?2",params![t,j.id])?;
+  j.attempts+=1; j.state="RUNNING".into();Some(j)
+ }else{None};
+ tx.commit()?;Ok(job)
+}
+fn complete(db:&Connection,j:&Job,success:bool,output:&str,retryable:bool)->Result<()>{
+ let state=if success{"DONE"}else if retryable&&j.attempts<j.max_attempts{"QUEUED"}else{"FAILED"};
+ let t=now();let due=if state=="QUEUED"{t+15*j.attempts}else{j.due};
+ let output:String=output.chars().take(2048).collect();
+ db.execute("UPDATE jobs SET state=?1,result=?2,due=?3,updated=?4 WHERE id=?5 AND state='RUNNING' AND attempts=?6",params![state,output,due,t,j.id,j.attempts])?;
+ Ok(())
+}
+fn cancel(db:&Connection,id:&str)->Result<()>{
+ if db.execute("UPDATE jobs SET state='CANCELLED',updated=?1,result='' WHERE id=?2 AND state IN ('QUEUED','RUNNING')",params![now(),id])?!=1{return Err("Không tìm thấy tác vụ đang chờ/chạy".into());}Ok(())
+}
+pub async fn worker(){
+ let mut last_prune=0;
+ loop{
+  match open(){
+   Ok(mut db)=>{
+    if now()-last_prune>=3600{if prune(&db).is_ok(){last_prune=now();}}
+    match claim(&mut db,now()){
+     Ok(Some(j))=>{
+      let items=engine::plan(&j.plan);
+      let result=if !allowed(&db,&items).unwrap_or(false){complete(&db,&j,false,"Tool bị tắt hoặc kế hoạch không hợp lệ",false)}
+       else{match tokio::time::timeout(Duration::from_secs(10),engine::execute(&items)).await{
+        Ok(output)=>{let ok=!output.contains("không khả dụng");complete(&db,&j,ok,&output,true)},
+        Err(_)=>complete(&db,&j,false,"Hết thời gian đọc chỉ số",true),
+       }};
+      if result.is_err(){eprintln!("Không cập nhật được tác vụ SQLite.");}
+     }
+     Ok(None)=>{},
+     Err(_)=>eprintln!("Không đọc được hàng đợi SQLite."),
+    }
+   }
+   Err(_)=>eprintln!("Không mở được SQLite; bỏ qua chu kỳ tác vụ."),
+  }
+  tokio::time::sleep(Duration::from_secs(3)).await;
+ }
+}
+fn history(db:&Connection)->Result<String>{
+ let mut q=db.prepare("SELECT plan,count(*),sum(delivered) FROM observations GROUP BY plan ORDER BY count(*) DESC,plan LIMIT 20")?;
+ let rows=q.query_map([],|r|Ok(format!("{} | {} yêu cầu | {} đã gửi",r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?;
+ let lines=rows.collect::<rusqlite::Result<Vec<_>>>()?;
+ Ok(format!("Memory metadata: {} | retention {} ngày\n{}",if setting(db,"memory_enabled")?==1{"ON"}else{"OFF"},setting(db,"retention_days")?,lines.join("\n")))
+}
+fn export(db:&Connection,backup:bool)->Result<PathBuf>{
+ let dir=private_dir()?;
+ let path=dir.join(format!("{}-{}.{}",if backup{"backup"}else{"export"},uuid::Uuid::new_v4(),if backup{"sqlite3"}else{"json"}));
+ let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path)?;
+ let result=(||->Result<()>{
+  if backup{drop(file);db.execute("VACUUM INTO ?1",[path.to_str().ok_or("Đường dẫn không hợp lệ")?])?;}
+  else{let data=serde_json::json!({"jobs":jobs(db,2100)?,"history_summary":history(db)?});file.write_all(&serde_json::to_vec_pretty(&data)?)?;file.sync_all()?;}
+  Ok(())
+ })();
+ if let Err(e)=result{let _=fs::remove_file(&path);return Err(e);}
+ Ok(path)
+}
+pub fn command(args:&[String])->Result<String>{
+ let mut db=open()?;
+ let args=args.iter().map(String::as_str).collect::<Vec<_>>();
+ match args.as_slice(){
+  ["--queue"]=>{let rows=jobs(&db,20)?;Ok(if rows.is_empty(){"Hàng đợi trống".into()}else{rows.into_iter().map(|j|format!("{} | {} | {} | ưu tiên {} | {}/{} | due {}\n{}",j.id,j.plan,j.state,j.priority,j.attempts,j.max_attempts,j.due,j.result)).collect::<Vec<_>>().join("\n")})}
+  ["--task-add",plan,delay,priority,attempts]=>Ok(format!("Đã đưa vào hàng đợi: {}",enqueue(&mut db,plan,delay.parse()?,priority.parse()?,attempts.parse()?)?)),
+  ["--task-cancel",id]=>{cancel(&db,id)?;Ok("Đã hủy; nếu đang đọc chỉ số, kết quả sẽ bị bỏ qua.".into())}
+  ["--task-retry",id]=>{
+   let plan:String=db.query_row("SELECT plan FROM jobs WHERE id=?1 AND state='FAILED'",[id],|r|r.get(0))?;
+   Ok(format!("Đã tạo tác vụ retry: {}",enqueue(&mut db,&plan,0,5,2)?))
+  }
+  ["--policy"]=>{let mut lines=Vec::new();for tool in ["STATUS","CPU","RAM","SWAP","BATTERY","TEMP","LOAD","UPTIME","HELP"]{lines.push(format!("{tool}: {}",if allowed(&db,&[engine::from_name(tool)])?{"ON"}else{"OFF"}));}Ok(lines.join("\n"))}
+  ["--policy-set",tool,state]=>{
+   if engine::from_name(tool)==Intent::Unknown||*tool=="HELP"||!matches!(*state,"on"|"off"){return Err("Tool hoặc trạng thái không hợp lệ".into());}
+   db.execute("INSERT INTO policy(tool,enabled) VALUES(?1,?2) ON CONFLICT(tool) DO UPDATE SET enabled=excluded.enabled",params![tool,(*state=="on") as i64])?;Ok("Đã cập nhật quyền công cụ".into())
+  }
+  ["--history"]=>history(&db),
+  ["--memory",mode] if matches!(*mode,"on"|"off")=>{db.execute("UPDATE settings SET value=?1 WHERE key='memory_enabled'",[(*mode=="on") as i64])?;Ok("Đã cập nhật lưu lịch sử metadata".into())}
+  ["--memory-clear"]=>{db.execute("DELETE FROM observations",[])?;Ok("Đã xóa lịch sử metadata".into())}
+  ["--data-prune",days]=>{let days:i64=days.parse()?;if !(1..=365).contains(&days){return Err("Retention 1–365 ngày".into());}db.execute("UPDATE settings SET value=?1 WHERE key='retention_days'",[days])?;prune(&db)?;Ok("Đã cập nhật retention và dọn dữ liệu hết hạn".into())}
+  ["--data-export"]=>Ok(format!("Đã xuất dữ liệu cục bộ: {}",export(&db,false)?.display())),
+  ["--data-backup"]=>Ok(format!("Đã sao lưu SQLite cục bộ: {}",export(&db,true)?.display())),
+  _=>Err("Tham số không hợp lệ; xem docs/REQUIREMENTS.md".into()),
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ fn db()->Connection{let c=Connection::open_in_memory().unwrap();c.execute_batch(SCHEMA).unwrap();c}
+ #[test]fn queue_order_cancel_and_retry(){
+  let mut c=db();let a=enqueue(&mut c,"CPU",0,1,2).unwrap();let b=enqueue(&mut c,"RAM",0,9,2).unwrap();
+  let j=claim(&mut c,now()).unwrap().unwrap();assert_eq!(j.id,b);complete(&c,&j,false,"timeout",true).unwrap();
+  let j=claim(&mut c,now()).unwrap().unwrap();assert_eq!(j.id,a);cancel(&c,&a).unwrap();complete(&c,&j,true,"CPU",false).unwrap();
+  assert_eq!(c.query_row("SELECT state FROM jobs WHERE id=?1",[a],|r|r.get::<_,String>(0)).unwrap(),"CANCELLED");
+  let j=claim(&mut c,now()+60).unwrap().unwrap();assert_eq!(j.id,b);assert_eq!(j.attempts,2);complete(&c,&j,false,"timeout",true).unwrap();
+  assert!(claim(&mut c,now()+100).unwrap().is_none());
+ }
+ #[test]fn policy_denies_composite_and_unknown(){
+  let mut c=db();c.execute("INSERT INTO policy VALUES('CPU',0)",[]).unwrap();
+  assert!(!allowed(&c,&[Intent::Status]).unwrap());
+  assert!(enqueue(&mut c,"CPU",0,1,1).is_err());assert!(enqueue(&mut c,"EXEC",0,1,1).is_err());assert!(enqueue(&mut c,"RAM",0,1,1).is_ok());
+ }
+ #[test]fn delayed_jobs_not_claimed(){
+  let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());
+ }
+}
