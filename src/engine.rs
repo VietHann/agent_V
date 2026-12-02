@@ -83,12 +83,14 @@ pub fn format_results(results:&[ToolResult],detailed:bool)->String{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AliasFile { aliases: BTreeMap<String,String> }
+struct AliasFile { #[serde(default="plugin_schema")] schema_version:u32, aliases: BTreeMap<String,String> }
+fn plugin_schema()->u32{1}
 #[derive(Default)]
 pub struct Plugins { aliases:BTreeMap<String,Intent> }
 impl Plugins {
     fn parse(data:&str)->Result<Self,&'static str>{
         let f:AliasFile=serde_json::from_str(data).map_err(|_|"Manifest không hợp lệ")?;
+        if f.schema_version!=plugin_schema(){return Err("Phiên bản manifest plugin không tương thích");}
         if f.aliases.len()>32 {return Err("Quá nhiều alias");}
         let mut aliases=BTreeMap::new();
         for (key,value) in f.aliases {
@@ -124,7 +126,7 @@ fn edit_plugins(path:&Path,alias:&str,target:Option<&str>)->Result<(),&'static s
         p.aliases.extend(item.aliases);
     }else if p.aliases.remove(alias).is_none(){return Err("Alias không tồn tại");}
     let names:BTreeMap<_,_>=p.aliases.iter().map(|(k,i)|(k.as_str(),name(*i))).collect();
-    let data=serde_json::to_vec_pretty(&serde_json::json!({"aliases":names})).map_err(|_|"Không mã hóa được plugin")?;
+    let data=serde_json::to_vec_pretty(&serde_json::json!({"schema_version":plugin_schema(),"aliases":names})).map_err(|_|"Không mã hóa được plugin")?;
     Plugins::parse(std::str::from_utf8(&data).map_err(|_|"UTF-8")?)?;
     let dir=path.parent().ok_or("Thiếu thư mục plugin")?;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_|"Không tạo được thư mục")?;
@@ -141,6 +143,7 @@ fn edit_plugins(path:&Path,alias:&str,target:Option<&str>)->Result<(),&'static s
 pub fn plugin_command(args:&[String])->Result<String,&'static str>{
     let path=plugin_path()?;
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(){
+        ["--plugin-check"]=>{let p=Plugins::load(&path)?;return Ok(format!("Manifest schema: {} | tương thích | {} alias",plugin_schema(),p.aliases.len()));}
         ["--plugin-set",alias,target]=>edit_plugins(&path,alias,Some(target))?,
         ["--plugin-remove",alias]=>edit_plugins(&path,alias,None)?,
         _=>return Err("Tham số plugin không hợp lệ"),
@@ -169,6 +172,8 @@ mod tests{
         assert!(Plugins::parse(r#"{"aliases":{"/p_run":"SHELL"}}"#).is_err());
         assert!(Plugins::parse(r#"{"aliases":{},"command":"id"}"#).is_err());
         assert!(Plugins::parse(r#"{"aliases":{"/status":"CPU"}}"#).is_err());
+        assert!(Plugins::parse(r#"{"schema_version":2,"aliases":{}}"#).is_err());
+        assert!(Plugins::parse(r#"{"schema_version":1,"aliases":{}}"#).is_ok());
     }
     #[test] fn plugin_edit_roundtrip(){
         let dir=std::env::temp_dir().join(format!("agent-v-plugin-test-{}",uuid::Uuid::new_v4()));

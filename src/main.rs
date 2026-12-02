@@ -90,10 +90,10 @@ async fn run(bot: Bot, owner: i64) {
 async fn main() -> std::process::ExitCode {
     let args:Vec<String>=std::env::args().skip(1).collect();
     let arg = args.first().cloned();
-    if matches!(arg.as_deref(),Some("--conversation"|"--conversation-search"|"--conversation-clear"|"--transcript"|"--response-style"|"--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
+    if matches!(arg.as_deref(),Some("--task-progress"|"--task-after"|"--task-pause"|"--task-resume"|"--memory-status"|"--data-import-legacy"|"--legacy-history"|"--data-restore-history"|"--conversation"|"--conversation-search"|"--conversation-clear"|"--transcript"|"--response-style"|"--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
         return match store::command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Lệnh dữ liệu/tác vụ thất bại. Kiểm tra tham số, quyền file và docs/REQUIREMENTS.md.");std::process::ExitCode::FAILURE}};
     }
-    if matches!(arg.as_deref(),Some("--plugin-set"|"--plugin-remove")){
+    if matches!(arg.as_deref(),Some("--plugin-check"|"--plugin-set"|"--plugin-remove")){
         return match engine::plugin_command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
     }
     if let Some(command @ ("--gpt-login" | "--gpt-models" | "--gpt-logout" | "--gpt-check")) = arg.as_deref() {

@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS jobs(
  attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
  result TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state,due,priority);
+CREATE TABLE IF NOT EXISTS job_control(id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, paused INTEGER NOT NULL DEFAULT 0, parent TEXT, progress INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS imported_history(id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY, plan TEXT NOT NULL, interval_seconds INTEGER NOT NULL, next_due INTEGER NOT NULL, priority INTEGER NOT NULL, max_attempts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS policy(tool TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -57,13 +59,14 @@ fn allowed(db:&Connection,items:&[Intent])->Result<bool>{
 pub fn permitted(items:&[Intent])->bool{open().and_then(|db|allowed(&db,items)).unwrap_or(false)}
 fn setting(db:&Connection,key:&str)->Result<i64>{Ok(db.query_row("SELECT value FROM settings WHERE key=?1",[key],|r|r.get(0))?)}
 fn prune(db:&Connection)->Result<()>{
+ db.execute("DELETE FROM imported_history WHERE at<?1",[now()-setting(db,"retention_days")?.clamp(1,365)*86400])?;
  let cutoff=now()-setting(db,"retention_days")?.clamp(1,365)*86400;
- db.execute("DELETE FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') AND updated<?1",[cutoff])?;
+ db.execute("DELETE FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') AND updated<?1 AND id NOT IN (SELECT parent FROM job_control WHERE parent IS NOT NULL)",[cutoff])?;
  db.execute("DELETE FROM observations WHERE at<?1",[cutoff])?;
  db.execute("DELETE FROM conversation WHERE at<?1",[cutoff])?;
  db.execute("DELETE FROM conversation WHERE id IN (SELECT id FROM conversation ORDER BY id DESC LIMIT -1 OFFSET 500)",[])?;
  db.execute("DELETE FROM observations WHERE id IN (SELECT id FROM observations ORDER BY id DESC LIMIT -1 OFFSET 2000)",[])?;
- db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') ORDER BY updated DESC LIMIT -1 OFFSET 2000)",[])?;
+ db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') AND id NOT IN (SELECT parent FROM job_control WHERE parent IS NOT NULL) ORDER BY updated DESC LIMIT -1 OFFSET 2000)",[])?;
  Ok(())
 }
 pub fn observe(items:&[Intent],delivered:bool){
@@ -128,13 +131,39 @@ fn tick_schedules(db:&mut Connection,t:i64)->Result<()>{
  }
  tx.commit()?;Ok(())
 }
+fn dependency(db:&mut Connection,plan:&str,parent:&str,priority:i64)->Result<String>{
+ let items=engine::plan(plan);
+ if items.is_empty()||items.contains(&Intent::Help)||!(0..=9).contains(&priority){return Err("Kế hoạch không hợp lệ".into());}
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ if !allowed(&tx,&items)?{return Err("Tool bị tắt".into());}
+ let parent_state:String=tx.query_row("SELECT state FROM jobs WHERE id=?1",[parent],|r|r.get(0))?;
+ if matches!(parent_state.as_str(),"FAILED"|"CANCELLED"){return Err("Tác vụ cha không thành công".into());}
+ let count:i64=tx.query_row("SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')",[],|r|r.get(0))?;
+ if count>=100{return Err("Hàng đợi đầy".into());}
+ let id=uuid::Uuid::new_v4().to_string();let t=now();
+ tx.execute("INSERT INTO jobs(id,plan,priority,due,created,updated,state,max_attempts) VALUES(?1,?2,?3,?4,?4,?4,'QUEUED',2)",params![id,encode(&items),priority,t])?;
+ tx.execute("INSERT INTO job_control(id,parent) VALUES(?1,?2)",params![id,parent])?;
+ tx.commit()?;Ok(id)
+}
+fn pause(db:&mut Connection,id:&str,paused:bool)->Result<()>{
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ let state:String=tx.query_row("SELECT state FROM jobs WHERE id=?1",[id],|r|r.get(0))?;
+ if state!="QUEUED"{return Err("Chỉ tạm dừng/tiếp tục tác vụ chưa chạy".into());}
+ tx.execute("INSERT INTO job_control(id,paused) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET paused=excluded.paused",params![id,paused as i64])?;
+ tx.commit()?;Ok(())
+}
 fn claim(db:&mut Connection,t:i64)->Result<Option<Job>>{
  let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
  // An expired lease can be recovered only for the same bounded read-only plan.
  tx.execute("UPDATE jobs SET state=CASE WHEN attempts<max_attempts THEN 'QUEUED' ELSE 'FAILED' END, updated=?1, result='Tác vụ gián đoạn' WHERE state='RUNNING' AND updated<?2",params![t,t-60])?;
- let job=tx.query_row("SELECT id,plan,priority,due,state,attempts,max_attempts,result FROM jobs WHERE state='QUEUED' AND due<=?1 ORDER BY priority DESC,due,created,rowid LIMIT 1",[t],|r|Ok(Job{id:r.get(0)?,plan:r.get(1)?,priority:r.get(2)?,due:r.get(3)?,state:r.get(4)?,attempts:r.get(5)?,max_attempts:r.get(6)?,result:r.get(7)?})).optional()?;
+ tx.execute("UPDATE jobs SET state='CANCELLED',updated=?1,result='Tác vụ cha không thành công' WHERE state='QUEUED' AND id IN (SELECT c.id FROM job_control c JOIN jobs p ON p.id=c.parent WHERE p.state IN ('FAILED','CANCELLED'))",[t])?;
+ tx.execute("UPDATE job_control SET parent=NULL WHERE id IN (SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED'))",[])?;
+ let active:i64=tx.query_row("SELECT count(*) FROM jobs WHERE state='RUNNING'",[],|r|r.get(0))?;
+ if active>=2{tx.commit()?;return Ok(None);}
+ let job=tx.query_row("SELECT j.id,j.plan,j.priority,j.due,j.state,j.attempts,j.max_attempts,j.result FROM jobs j LEFT JOIN job_control c ON c.id=j.id LEFT JOIN jobs p ON p.id=c.parent WHERE j.state='QUEUED' AND j.due<=?1 AND coalesce(c.paused,0)=0 AND (c.parent IS NULL OR p.state='DONE') ORDER BY j.priority DESC,j.due,j.created,j.rowid LIMIT 1",[t],|r|Ok(Job{id:r.get(0)?,plan:r.get(1)?,priority:r.get(2)?,due:r.get(3)?,state:r.get(4)?,attempts:r.get(5)?,max_attempts:r.get(6)?,result:r.get(7)?})).optional()?;
  let job=if let Some(mut j)=job{
   tx.execute("UPDATE jobs SET state='RUNNING',attempts=attempts+1,updated=?1 WHERE id=?2",params![t,j.id])?;
+  tx.execute("INSERT INTO job_control(id,progress) VALUES(?1,0) ON CONFLICT(id) DO UPDATE SET progress=0",[&j.id])?;
   j.attempts+=1; j.state="RUNNING".into();Some(j)
  }else{None};
  tx.commit()?;Ok(job)
@@ -143,34 +172,55 @@ fn complete(db:&Connection,j:&Job,success:bool,output:&str,retryable:bool)->Resu
  let state=if success{"DONE"}else if retryable&&j.attempts<j.max_attempts{"QUEUED"}else{"FAILED"};
  let t=now();let due=if state=="QUEUED"{t+15*j.attempts}else{j.due};
  let output:String=output.chars().take(2048).collect();
- db.execute("UPDATE jobs SET state=?1,result=?2,due=?3,updated=?4 WHERE id=?5 AND state='RUNNING' AND attempts=?6",params![state,output,due,t,j.id,j.attempts])?;
+ let changed=db.execute("UPDATE jobs SET state=?1,result=?2,due=?3,updated=?4 WHERE id=?5 AND state='RUNNING' AND attempts=?6",params![state,output,due,t,j.id,j.attempts])?;
+ if changed==1{
+  db.execute("UPDATE job_control SET parent=CASE WHEN ?1 IN ('DONE','FAILED') THEN NULL ELSE parent END, progress=CASE WHEN ?1='DONE' THEN 100 WHEN ?1='QUEUED' THEN 0 ELSE progress END WHERE id=?2",params![state,j.id])?;
+ }
  Ok(())
 }
 fn cancel(db:&Connection,id:&str)->Result<()>{
  if db.execute("UPDATE jobs SET state='CANCELLED',updated=?1,result='' WHERE id=?2 AND state IN ('QUEUED','RUNNING')",params![now(),id])?!=1{return Err("Không tìm thấy tác vụ đang chờ/chạy".into());}Ok(())
 }
+async fn run_job(j:Job){
+ let Ok(db)=open() else{return;};
+ let items=engine::plan(&j.plan);
+ let result=if !allowed(&db,&items).unwrap_or(false){complete(&db,&j,false,"Tool bị tắt hoặc kế hoạch không hợp lệ",false)}
+ else{
+  let work=async{
+   let mut results=Vec::new();
+   for (index,item) in items.iter().enumerate(){
+    let current=db.query_row("SELECT state FROM jobs WHERE id=?1 AND attempts=?2",params![j.id,j.attempts],|r|r.get::<_,String>(0)).ok();
+    if current.as_deref()!=Some("RUNNING"){return None;}
+    if !allowed(&db,&items).unwrap_or(false){return Some((false,"Tool bị tắt".into(),false));}
+    results.extend(engine::collect(&[*item]).await);
+    let progress=((index+1)*100/items.len()) as i64;
+    let _=db.execute("UPDATE job_control SET progress=?1 WHERE id=?2 AND EXISTS(SELECT 1 FROM jobs WHERE id=?2 AND state='RUNNING' AND attempts=?3)",params![progress,j.id,j.attempts]);
+   }
+   let ok=!results.is_empty()&&results.iter().all(|r|r.quality!=engine::Quality::Unavailable);
+   Some((ok,engine::format_results(&results,false),true))
+  };
+  match tokio::time::timeout(Duration::from_secs(10),work).await{
+   Ok(Some((ok,output,retry)))=>complete(&db,&j,ok,&output,retry),
+   Ok(None)=>Ok(()),
+   Err(_)=>complete(&db,&j,false,"Hết thời gian đọc chỉ số",true),
+  }
+ };
+ if result.is_err(){eprintln!("Không cập nhật được tác vụ SQLite.");}
+}
 pub async fn worker(){
  let mut last_prune=0;
  loop{
-  match open(){
-   Ok(mut db)=>{
-    if now()-last_prune>=3600{if prune(&db).is_ok(){last_prune=now();}}
-    if tick_schedules(&mut db,now()).is_err(){eprintln!("Không cập nhật được lịch giám sát.");}
-    match claim(&mut db,now()){
-     Ok(Some(j))=>{
-      let items=engine::plan(&j.plan);
-      let result=if !allowed(&db,&items).unwrap_or(false){complete(&db,&j,false,"Tool bị tắt hoặc kế hoạch không hợp lệ",false)}
-       else{match tokio::time::timeout(Duration::from_secs(10),engine::collect(&items)).await{
-        Ok(results)=>{let ok=!results.is_empty()&&results.iter().all(|r|r.quality!=engine::Quality::Unavailable);let output=engine::format_results(&results,false);complete(&db,&j,ok,&output,true)},
-        Err(_)=>complete(&db,&j,false,"Hết thời gian đọc chỉ số",true),
-       }};
-      if result.is_err(){eprintln!("Không cập nhật được tác vụ SQLite.");}
-     }
-     Ok(None)=>{},
-     Err(_)=>eprintln!("Không đọc được hàng đợi SQLite."),
-    }
-   }
-   Err(_)=>eprintln!("Không mở được SQLite; bỏ qua chu kỳ tác vụ."),
+  let batch=(||->Result<Vec<Job>>{
+   let mut db=open()?;
+   if now()-last_prune>=3600{prune(&db)?;last_prune=now();}
+   tick_schedules(&mut db,now())?;
+   let mut jobs=Vec::new();
+   for _ in 0..2{if let Some(j)=claim(&mut db,now())?{jobs.push(j);}else{break;}}
+   Ok(jobs)
+  })();
+  match batch{
+   Ok(mut jobs)=>{if let Some(a)=jobs.pop(){if let Some(b)=jobs.pop(){tokio::join!(run_job(a),run_job(b));}else{run_job(a).await;}}}
+   Err(_)=>eprintln!("Không đọc được hàng đợi SQLite."),
   }
   tokio::time::sleep(Duration::from_secs(3)).await;
  }
@@ -209,6 +259,47 @@ fn history(db:&Connection)->Result<String>{
  let lines=rows.collect::<rusqlite::Result<Vec<_>>>()?;
  Ok(format!("Memory metadata: {} | retention {} ngày\n{}",if setting(db,"memory_enabled")?==1{"ON"}else{"OFF"},setting(db,"retention_days")?,lines.join("\n")))
 }
+fn import_legacy(db:&mut Connection,path:&Path)->Result<usize>{
+ let m=fs::symlink_metadata(path)?;
+ if !m.is_file()||m.len()>65536||m.permissions().mode()&0o077!=0{return Err("File lịch sử cũ không hợp lệ".into());}
+ let data:serde_json::Value=serde_json::from_str(&fs::read_to_string(path)?)?;
+ let rows=data["records"].as_array().ok_or("Sai định dạng")?;
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ let mut count=0;
+ for r in rows.iter().rev().take(64){
+  let Some(id)=r["id"].as_str().filter(|v|uuid::Uuid::parse_str(v).is_ok()) else{continue;};
+  let Some(status)=r["status"].as_str().filter(|v|matches!(*v,"COMPLETED"|"DELIVERY_FAILED"|"INTERRUPTED")) else{continue;};
+  let Some(tools)=r["tools"].as_array() else{continue;};
+  let plan=tools.iter().filter_map(|x|x.as_str()).collect::<Vec<_>>().join(",");
+  let items=engine::plan(&plan);
+  if items.is_empty()||items.contains(&Intent::Help){continue;}
+  let Some(at)=r["started"].as_i64().filter(|v|*v>0&&*v<=now()) else{continue;};
+  if at<now()-setting(&tx,"retention_days")?.clamp(1,365)*86400{continue;}
+  count+=tx.execute("INSERT OR IGNORE INTO imported_history VALUES(?1,?2,?3,?4)",params![id,encode(&items),status,at])?;
+ }
+ tx.commit()?;Ok(count)
+}
+// Restore only validated historical metadata from a local backup. Never restore jobs,
+// permissions, settings, conversation text or runnable state.
+fn restore_history(db:&mut Connection,path:&Path)->Result<usize>{
+ let m=fs::symlink_metadata(path)?;
+ if !m.is_file()||m.len()>32*1024*1024||m.permissions().mode()&0o077!=0{return Err("Backup không hợp lệ".into());}
+ let source=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+ source.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+ let ok:String=source.query_row("PRAGMA quick_check(1)",[],|r|r.get(0))?;
+ if ok!="ok"{return Err("Backup lỗi integrity".into());}
+ let mut q=source.prepare("SELECT at,plan,delivered FROM observations ORDER BY id DESC LIMIT 2000")?;
+ let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?)))?;
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ let mut count=0;
+ for row in rows{
+  let (at,plan,delivered)=row?;
+  let items=engine::plan(&plan);
+  if items.is_empty()||items.contains(&Intent::Help)||at<now()-setting(&tx,"retention_days")?.clamp(1,365)*86400||at>now()||!matches!(delivered,0|1){continue;}
+  count+=tx.execute("INSERT INTO observations(at,plan,delivered) SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM observations WHERE at=?1 AND plan=?2 AND delivered=?3)",params![at,encode(&items),delivered])?;
+ }
+ prune(&tx)?;tx.commit()?;Ok(count)
+}
 fn export(db:&Connection,backup:bool)->Result<PathBuf>{
  let dir=private_dir()?;
  let path=dir.join(format!("{}-{}.{}",if backup{"backup"}else{"export"},uuid::Uuid::new_v4(),if backup{"sqlite3"}else{"json"}));
@@ -229,6 +320,26 @@ pub fn command(args:&[String])->Result<String>{
    let mut q=db.prepare("SELECT id,state,updated FROM jobs WHERE state IN ('DONE','FAILED') ORDER BY updated DESC,id LIMIT 100")?;
    let events=q.query_map([],|r|Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"at":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
    Ok(serde_json::to_string(&events)?)
+  }
+  ["--task-progress",id]=>{
+   let (state,paused,progress,parent):(String,i64,i64,Option<String>)=db.query_row("SELECT j.state,coalesce(c.paused,0),coalesce(c.progress,0),c.parent FROM jobs j LEFT JOIN job_control c ON c.id=j.id WHERE j.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+   Ok(format!("{} | {}% | {} | phụ thuộc: {}",if paused==1&&state=="QUEUED"{"PAUSED"}else{&state},progress, id,parent.as_deref().unwrap_or("không")))
+  }
+  ["--task-after",plan,parent,priority]=>Ok(format!("Đã tạo tác vụ phụ thuộc: {}",dependency(&mut db,plan,parent,priority.parse()?)?)),
+  ["--task-pause",id]=>{pause(&mut db,id,true)?;Ok("Đã tạm dừng tác vụ chờ".into())}
+  ["--task-resume",id]=>{pause(&mut db,id,false)?;Ok("Đã tiếp tục tác vụ".into())}
+  ["--memory-status"]=>{let count:i64=db.query_row("SELECT count(*) FROM conversation",[],|r|r.get(0))?;let metadata:i64=db.query_row("SELECT count(*) FROM observations",[],|r|r.get(0))?;Ok(format!("Metadata: {} | {} bản ghi\nHội thoại: {} | {} bản ghi\nRetention: {} ngày",setting(&db,"memory_enabled")?,metadata,setting(&db,"transcript_enabled")?,count,setting(&db,"retention_days")?))}
+  ["--data-import-legacy"]=>Ok(format!("Đã nhập {} bản ghi lịch sử cũ, không chạy lại tác vụ",import_legacy(&mut db,&private_dir()?.join("tasks.json"))?)),
+  ["--legacy-history"]=>{
+   let mut q=db.prepare("SELECT id,plan,state,at FROM imported_history ORDER BY at DESC LIMIT 20")?;
+   let rows=q.query_map([],|r|Ok(format!("{} | {} | {} | {}",r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+   Ok(if rows.is_empty(){"Chưa có lịch sử nhập".into()}else{rows.join("\n")})
+  }
+  ["--data-restore-history",name]=>{
+   let id=name.strip_prefix("backup-").and_then(|v|v.strip_suffix(".sqlite3")).ok_or("Tên backup không hợp lệ")?;
+   uuid::Uuid::parse_str(id)?;
+   if id.len()!=36{return Err("Tên backup không hợp lệ".into());}
+   Ok(format!("Đã nhập {} bản ghi metadata từ backup",restore_history(&mut db,&private_dir()?.join(name))?))
   }
   ["--queue"]=>{let rows=jobs(&db,20)?;Ok(if rows.is_empty(){"Hàng đợi trống".into()}else{rows.into_iter().map(|j|format!("{} | {} | {} | ưu tiên {} | {}/{} | due {}\n{}",j.id,j.plan,j.state,j.priority,j.attempts,j.max_attempts,j.due,j.result)).collect::<Vec<_>>().join("\n")})}
   ["--task-add",plan,delay,priority,attempts]=>Ok(format!("Đã đưa vào hàng đợi: {}",enqueue(&mut db,plan,delay.parse()?,priority.parse()?,attempts.parse()?)?)),
@@ -262,7 +373,7 @@ pub fn command(args:&[String])->Result<String>{
 #[cfg(test)]
 mod tests{
  use super::*;
- fn db()->Connection{let c=Connection::open_in_memory().unwrap();c.execute_batch(SCHEMA).unwrap();c}
+ fn db()->Connection{let c=Connection::open_in_memory().unwrap();c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();c.execute_batch(SCHEMA).unwrap();c}
  #[test]fn queue_order_cancel_and_retry(){
   let mut c=db();let a=enqueue(&mut c,"CPU",0,1,2).unwrap();let b=enqueue(&mut c,"RAM",0,9,2).unwrap();
   let j=claim(&mut c,now()).unwrap().unwrap();assert_eq!(j.id,b);complete(&c,&j,false,"timeout",true).unwrap();
@@ -292,6 +403,15 @@ mod tests{
   assert_eq!(conversation(&c,"CPU").unwrap(),"[]");
   c.execute("UPDATE conversation SET at=0",[]).unwrap();prune(&c).unwrap();
   assert_eq!(conversation(&c,"").unwrap(),"[]");
+ }
+ #[test]fn pause_dependency_and_parallel_cap(){
+  let mut c=db();let a=enqueue(&mut c,"CPU",0,5,2).unwrap();
+  let b=dependency(&mut c,"RAM",&a,9).unwrap();
+  pause(&mut c,&a,true).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());
+  pause(&mut c,&a,false).unwrap();let first=claim(&mut c,now()).unwrap().unwrap();assert_eq!(first.id,a);
+  let x=enqueue(&mut c,"TEMP",0,5,2).unwrap();let second=claim(&mut c,now()).unwrap().unwrap();assert_eq!(second.id,x);
+  assert!(claim(&mut c,now()).unwrap().is_none());
+  complete(&c,&first,true,"ok",false).unwrap();assert_eq!(claim(&mut c,now()).unwrap().unwrap().id,b);
  }
  #[test]fn delayed_jobs_not_claimed(){
   let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());

@@ -207,6 +207,11 @@ class Dashboard(Gtk.Window):
         integrations.pack_start(self.apps, False, False, 0)
         self.local_apps = []
         self.button(integrations, "Mở ứng dụng đã chọn tại máy", self.open_app)
+        self.workspace_label = Gtk.Label(label="Chưa chọn workspace. Chỉ dùng cục bộ trong phiên GUI.", xalign=0)
+        self.workspace_label.set_line_wrap(True)
+        integrations.pack_start(self.workspace_label, False, False, 0)
+        self.button(integrations, "Chọn thư mục workspace", self.choose_workspace)
+        self.button(integrations, "Mở thư mục workspace đã chọn", self.open_workspace)
         self.label(integrations, "Codex CLI và MCP chưa có adapter điều phối; không hỗ trợ gửi prompt từ Telegram.")
         self.button(integrations, "Mở tài liệu tích hợp", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/blob/main/docs/RESEARCH.md"]))
 
@@ -239,6 +244,11 @@ class Dashboard(Gtk.Window):
         self.button(tasks, "Xem hàng đợi và kết quả", lambda: self.run([AGENT, "--queue"], output=self.task_result))
         self.task_id = Gtk.Entry(placeholder_text="ID đầy đủ của tác vụ")
         tasks.pack_start(self.task_id, False, False, 0)
+        self.button(tasks, "Xem tiến độ theo ID", lambda: self.run([AGENT, "--task-progress", self.task_id.get_text().strip()], output=self.task_result))
+        self.button(tasks, "Tạm dừng tác vụ đang chờ", lambda: self.run([AGENT, "--task-pause", self.task_id.get_text().strip()], output=self.task_result))
+        self.button(tasks, "Tiếp tục tác vụ", lambda: self.run([AGENT, "--task-resume", self.task_id.get_text().strip()], output=self.task_result))
+        self.button(tasks, "Tạo tác vụ sau khi ID trên hoàn thành", lambda: self.run([AGENT, "--task-after", self.queue_plan.get_active_text(), self.task_id.get_text().strip(), str(self.queue_priority.get_value_as_int())], output=self.task_result))
+        self.label(tasks, "Tối đa hai tác vụ giám sát đồng thời. Tiến độ theo số công cụ đã xử lý.")
         self.button(tasks, "Hủy tác vụ", lambda: self.run([AGENT, "--task-cancel", self.task_id.get_text().strip()], output=self.task_result))
         self.button(tasks, "Thử lại tác vụ thất bại", lambda: self.run([AGENT, "--task-retry", self.task_id.get_text().strip()], output=self.task_result))
 
@@ -257,6 +267,13 @@ class Dashboard(Gtk.Window):
         data.pack_start(self.data_result, False, False, 0)
         for title, args in [("Tóm tắt lịch sử", ["--history"]), ("Bật lưu lịch sử", ["--memory", "on"]), ("Tắt lưu lịch sử", ["--memory", "off"]), ("Xuất JSON cục bộ", ["--data-export"]), ("Sao lưu SQLite", ["--data-backup"]), ("Danh sách quyền tool", ["--policy"])]:
             self.button(data, title, lambda a=args: self.run([AGENT]+a, output=self.data_result))
+        self.button(data, "Trạng thái bộ nhớ", lambda: self.run([AGENT, "--memory-status"], output=self.data_result))
+        self.button(data, "Nhập lịch sử JSON cũ", lambda: self.run([AGENT, "--data-import-legacy"], output=self.data_result))
+        self.button(data, "Xem lịch sử đã nhập", lambda: self.run([AGENT, "--legacy-history"], output=self.data_result))
+        self.backup_name = Gtk.Entry(placeholder_text="backup-UUID.sqlite3")
+        data.pack_start(self.backup_name, False, False, 0)
+        self.button(data, "Khôi phục metadata lịch sử từ backup", self.restore_history)
+        self.label(data, "Chỉ nhập lịch sử công cụ, không khôi phục lịch chạy, quyền, hội thoại hoặc tác vụ đang chạy.")
         self.button(data, "Xóa lịch sử metadata", self.clear_memory)
         self.retention = Gtk.SpinButton.new_with_range(1, 365, 1)
         self.retention.set_value(30)
@@ -293,6 +310,7 @@ class Dashboard(Gtk.Window):
         self.tool_result.set_line_wrap(True)
         plugins.pack_start(self.tool_result, False, False, 0)
         self.button(plugins, "Danh sách tools", lambda: self.run([AGENT, "--tools"], output=self.tool_result))
+        self.button(plugins, "Kiểm tra phiên bản và tương thích manifest", lambda: self.run([AGENT, "--plugin-check"], output=self.tool_result))
         self.button(plugins, "Danh sách alias plugin", lambda: self.run([AGENT, "--plugins"], output=self.tool_result))
         self.label(plugins, "Plugin dạng khai báo: chỉ ánh xạ alias đến tool có sẵn, không nạp mã thực thi.")
         self.alias_entry = Gtk.Entry(placeholder_text="/p_pin")
@@ -561,6 +579,37 @@ class Dashboard(Gtk.Window):
             except (OSError, ValueError, subprocess.SubprocessError):
                 GLib.idle_add(self.finish, False, "Không đọc được hội thoại.", self.conversation_text, None, None)
         threading.Thread(target=worker, daemon=True).start()
+
+    def restore_history(self):
+        name = self.backup_name.get_text().strip()
+        if not re.fullmatch(r"backup-[0-9a-fA-F-]{36}\.sqlite3", name):
+            self.notice.set_text("Nhập tên file backup đã tạo tại máy.")
+            return
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Nhập metadata lịch sử từ backup cục bộ? Không ghi đè cấu hình hay chạy lại tác vụ.")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self.run([AGENT, "--data-restore-history", name], output=self.data_result)
+
+    def choose_workspace(self):
+        dialog = Gtk.FileChooserDialog(title="Chọn workspace", parent=self, action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dialog.add_buttons("Hủy", Gtk.ResponseType.CANCEL, "Chọn", Gtk.ResponseType.OK)
+        if dialog.run() == Gtk.ResponseType.OK:
+            folder = dialog.get_filename()
+            if folder and os.path.isdir(folder):
+                self.workspace = folder
+                self.workspace_label.set_text(folder)
+        dialog.destroy()
+
+    def open_workspace(self):
+        folder = getattr(self, "workspace", None)
+        if not folder or not os.path.isdir(folder):
+            self.notice.set_text("Chọn workspace trước.")
+            return
+        try:
+            Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(folder).get_uri(), None)
+        except GLib.Error:
+            self.notice.set_text("Không mở được thư mục.")
 
     def clear_memory(self):
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Xóa lịch sử metadata và hội thoại? Bản sao lưu cũ không bị xóa.")
