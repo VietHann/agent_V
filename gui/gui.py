@@ -212,8 +212,29 @@ class Dashboard(Gtk.Window):
         integrations.pack_start(self.workspace_label, False, False, 0)
         self.button(integrations, "Chọn thư mục workspace", self.choose_workspace)
         self.button(integrations, "Mở thư mục workspace đã chọn", self.open_workspace)
-        self.label(integrations, "Codex CLI và MCP chưa có adapter điều phối; không hỗ trợ gửi prompt từ Telegram.")
+        self.button(integrations, "Mở workspace bằng VS Code tại máy", self.open_vscode_workspace)
+        self.label(integrations, "Codex CLI chưa có adapter điều phối. MCP chỉ đọc metadata từ trang MCP, không gọi tool hoặc gửi prompt từ Telegram.")
         self.button(integrations, "Mở tài liệu tích hợp", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/blob/main/docs/RESEARCH.md"]))
+
+        mcp = self.page(stack, "mcp", "MCP")
+        self.label(mcp, "Chỉ kết nối server HTTP cục bộ đang chạy ở 127.0.0.1:<port>/mcp. Hỗ trợ handshake 2025; không gửi credential, không thực thi tool. Mọi kết nối do bạn chủ động yêu cầu.")
+        self.mcp_port = Gtk.SpinButton.new_with_range(1, 65535, 1)
+        self.mcp_port.set_value(3000)
+        mcp.pack_start(self.mcp_port, False, False, 0)
+        self.mcp_result = Gtk.Label(label="Chưa kiểm tra MCP", xalign=0)
+        self.mcp_result.set_selectable(True)
+        self.mcp_result.set_line_wrap(True)
+        mcp.pack_start(self.mcp_result, False, False, 0)
+        self.button(mcp, "Lưu và bật cấu hình endpoint", lambda: self.run([AGENT, "--mcp-config", str(self.mcp_port.get_value_as_int())], output=self.mcp_result))
+        self.button(mcp, "Tắt MCP", lambda: self.run([AGENT, "--mcp-disable"], output=self.mcp_result))
+        self.button(mcp, "Xem cấu hình", lambda: self.run([AGENT, "--mcp-status"], output=self.mcp_result))
+        self.button(mcp, "Kiểm tra kết nối và danh sách tool", lambda: self.run([AGENT, "--mcp-probe"], output=self.mcp_result))
+        self.mcp_tool = Gtk.Entry(placeholder_text="Tên tool đã phát hiện")
+        mcp.pack_start(self.mcp_tool, False, False, 0)
+        self.button(mcp, "Cho phép hiển thị metadata", lambda: self.run([AGENT, "--mcp-tool-visible", self.mcp_tool.get_text().strip(), "on"], output=self.mcp_result))
+        self.button(mcp, "Ẩn metadata tool", lambda: self.run([AGENT, "--mcp-tool-visible", self.mcp_tool.get_text().strip(), "off"], output=self.mcp_result))
+        self.button(mcp, "Danh sách metadata được cho phép", lambda: self.run([AGENT, "--mcp-visible"], output=self.mcp_result))
+        self.label(mcp, "Quyền hiển thị không cấp quyền thực thi. Không gửi metadata server cho GPT.")
 
         desktop = self.page(stack, "desktop", "Desktop")
         self.desktop_info = Gtk.Label(label="Chưa kiểm tra phiên desktop.", xalign=0)
@@ -227,6 +248,11 @@ class Dashboard(Gtk.Window):
         self.task_result.set_line_wrap(True)
         tasks.pack_start(self.task_result, False, False, 0)
         self.button(tasks, "Làm mới lịch sử", lambda: self.run([AGENT, "--tasks"], output=self.task_result))
+        self.plan_text = Gtk.Entry(placeholder_text="kiểm tra CPU và RAM")
+        tasks.pack_start(self.plan_text, False, False, 0)
+        self.button(tasks, "Xem trước kế hoạch giám sát", lambda: self.run([AGENT, "--plan-preview", self.plan_text.get_text().strip()], output=self.task_result))
+        self.button(tasks, "Tạo chuỗi tác vụ giám sát", self.submit_plan)
+        self.label(tasks, "Kế hoạch cục bộ chỉ chấp nhận yêu cầu giám sát rõ ràng, tối đa ba công cụ.")
 
         self.label(tasks, "Hàng đợi cục bộ: tool chỉ đọc, chạy khi service hoạt động. Delay tính bằng giây.")
         self.queue_plan = Gtk.ComboBoxText()
@@ -296,6 +322,7 @@ class Dashboard(Gtk.Window):
         conversation.pack_start(self.conversation_text, False, False, 0)
         self.search_conversation = Gtk.Entry(placeholder_text="Tìm theo câu hỏi hoặc tên công cụ")
         conversation.pack_start(self.search_conversation, False, False, 0)
+        self.button(conversation, "Tóm tắt thống kê hội thoại", lambda: self.run([AGENT, "--conversation-summary"], output=self.conversation_text))
         self.button(conversation, "Xem hội thoại gần nhất", lambda: self.read_conversation(False))
         self.button(conversation, "Tìm hội thoại", lambda: self.read_conversation(True))
         self.button(conversation, "Bật lưu nguyên văn (cục bộ)", self.enable_transcript)
@@ -590,6 +617,29 @@ class Dashboard(Gtk.Window):
         dialog.destroy()
         if response == Gtk.ResponseType.YES:
             self.run([AGENT, "--data-restore-history", name], output=self.data_result)
+
+    def submit_plan(self):
+        text = self.plan_text.get_text().strip()
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Tạo chuỗi tác vụ giám sát từ yêu cầu đã nhập?")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self.run([AGENT, "--plan-add", text], output=self.task_result)
+
+    def open_vscode_workspace(self):
+        folder = getattr(self, "workspace", None)
+        if not folder or not os.path.isdir(folder):
+            self.notice.set_text("Chọn workspace trước.")
+            return
+        app = Gio.DesktopAppInfo.new("code.desktop")
+        if app is None:
+            self.notice.set_text("Không tìm thấy ứng dụng VS Code đã đăng ký.")
+            return
+        try:
+            ok = app.launch([Gio.File.new_for_path(folder)], None)
+            self.notice.set_text("Đã yêu cầu VS Code mở workspace." if ok else "Không mở được workspace.")
+        except GLib.Error:
+            self.notice.set_text("Không mở được workspace bằng VS Code.")
 
     def choose_workspace(self):
         dialog = Gtk.FileChooserDialog(title="Chọn workspace", parent=self, action=Gtk.FileChooserAction.SELECT_FOLDER)

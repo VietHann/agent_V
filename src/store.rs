@@ -132,6 +132,25 @@ fn tick_schedules(db:&mut Connection,t:i64)->Result<()>{
  }
  tx.commit()?;Ok(())
 }
+fn local_plan(db:&Connection,text:&str)->Result<Vec<Intent>>{
+ let plan=crate::intent::local_plan(text);
+ if plan.is_empty()||plan.contains(&Intent::Help)||!allowed(db,&plan)?{return Err("Yêu cầu không khớp tool giám sát được phép".into());}
+ Ok(plan)
+}
+fn plan_chain(db:&mut Connection,text:&str)->Result<Vec<String>>{
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ let items=local_plan(&tx,text)?;
+ let count:i64=tx.query_row("SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')",[],|r|r.get(0))?;
+ if count+items.len() as i64>100{return Err("Hàng đợi đầy".into());}
+ let mut ids:Vec<String>=Vec::new();let t=now();
+ for item in items{
+  let id=uuid::Uuid::new_v4().to_string();
+  tx.execute("INSERT INTO jobs(id,plan,priority,due,created,updated,state,max_attempts) VALUES(?1,?2,5,?3,?3,?3,'QUEUED',2)",params![id,engine::name(item),t])?;
+  if let Some(parent)=ids.last(){tx.execute("INSERT INTO job_control(id,parent) VALUES(?1,?2)",params![id,parent])?;}
+  ids.push(id);
+ }
+ tx.commit()?;Ok(ids)
+}
 fn dependency(db:&mut Connection,plan:&str,parent:&str,priority:i64)->Result<String>{
  let items=engine::plan(plan);
  if items.is_empty()||items.contains(&Intent::Help)||!(0..=9).contains(&priority){return Err("Kế hoạch không hợp lệ".into());}
@@ -317,6 +336,13 @@ pub fn command(args:&[String])->Result<String>{
  let mut db=open()?;
  let args=args.iter().map(String::as_str).collect::<Vec<_>>();
  match args.as_slice(){
+  ["--plan-preview",text]=>{let items=local_plan(&db,text)?;Ok(items.iter().enumerate().map(|(i,tool)|format!("{}. {} | chỉ đọc | {}",i+1,engine::name(*tool),if i==0{"bắt đầu"}else{"sau bước trước"})).collect::<Vec<_>>().join("\n"))}
+  ["--plan-add",text]=>Ok(format!("Đã tạo chuỗi tác vụ:\n{}",plan_chain(&mut db,text)?.join("\n"))),
+  ["--conversation-summary"]=>{
+   let mut q=db.prepare("SELECT plan,count(*),min(at),max(at) FROM conversation GROUP BY plan ORDER BY count(*) DESC,plan LIMIT 20")?;
+   let rows=q.query_map([],|r|Ok(format!("{} | {} lượt | từ {} đến {}",r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+   Ok(if rows.is_empty(){"Chưa có hội thoại đã lưu.".into()}else{format!("Tóm tắt thống kê cục bộ (không dùng LLM):\n{}",rows.join("\n"))})
+  }
   ["--queue-events"]=>{
    let mut q=db.prepare("SELECT id,state,updated FROM jobs WHERE state IN ('DONE','FAILED') ORDER BY updated DESC,id LIMIT 100")?;
    let events=q.query_map([],|r|Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"at":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -436,6 +462,15 @@ mod tests{
    source.execute("INSERT INTO policy VALUES('CPU',0)",[]).unwrap();}
   let mut c=db();assert_eq!(restore_history(&mut c,&p).unwrap(),1);assert_eq!(restore_history(&mut c,&p).unwrap(),0);
   assert!(allowed(&c,&[Intent::Cpu]).unwrap());assert!(jobs(&c,20).unwrap().is_empty());fs::remove_file(p).unwrap();
+ }
+ #[test]fn plan_chain_is_atomic_and_ordered(){
+  let mut c=db();
+  assert!(plan_chain(&mut c,"check CPU and run shell").is_err());
+  assert!(jobs(&c,20).unwrap().is_empty());
+  let ids=plan_chain(&mut c,"check cpu and ram").unwrap();
+  assert_eq!(ids.len(),2);
+  let first=claim(&mut c,now()).unwrap().unwrap();assert_eq!(first.id,ids[0]);assert!(claim(&mut c,now()).unwrap().is_none());
+  complete(&c,&first,true,"ok",false).unwrap();assert_eq!(claim(&mut c,now()).unwrap().unwrap().id,ids[1]);
  }
  #[test]fn delayed_jobs_not_claimed(){
   let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());
