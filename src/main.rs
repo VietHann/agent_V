@@ -2,6 +2,7 @@ mod health;
 mod chatgpt;
 mod intent;
 mod telegram;
+mod update;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use intent::Intent;
@@ -87,6 +88,12 @@ async fn main() -> std::process::ExitCode {
         return match chatgpt::local_command(command).await {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => { eprintln!("{e}"); std::process::ExitCode::FAILURE }
+        };
+    }
+    if let Some(command @ ("--check-update" | "--update")) = arg.as_deref() {
+        return match update::run(command == "--update").await {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => { eprintln!("Cập nhật: {e}"); std::process::ExitCode::FAILURE }
         };
     }
     if arg.as_deref() == Some("--version") {

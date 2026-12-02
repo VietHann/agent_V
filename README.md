@@ -87,3 +87,12 @@ Artifact CI cũng chứa gói amd64 cho Ubuntu 24.04. Sau khi xác minh nguồn 
 ### Chẩn đoán lỗi GPT (v0.2.1)
 
 Dùng `AGENT_V_GPT_MODEL=gpt-6.2-sol agent-v --gpt-check` hoặc chọn một slug thực sự có trong catalog. Lệnh in model, HTTP status, request ID và mã lỗi đã lọc; không in token, nội dung prompt hoặc toàn bộ response. Nếu API báo giới hạn usage, kiểm tra ChatGPT Settings → Usage và không tự động chuyển model hoặc tài khoản để né giới hạn.
+
+## Cập nhật từ v0.2.2
+
+```sh
+agent-v --check-update
+agent-v --update
+```
+
+Chỉ chạy tại terminal trên laptop. Kiểm tra GitHub Releases, so sánh version, hỏi xác nhận, tải .deb, kiểm tra SHA256 digest do GitHub cung cấp và metadata Debian, rồi gọi apt để cài. Không tự chạy cập nhật qua Telegram, không bỏ qua xác nhận hoặc sudo tự động. Phiên GPT và cấu hình user được giữ nguyên. SHA256 từ cùng nguồn GitHub không thay thế chữ ký độc lập; chỉ cài bản phát hành từ repository tin cậy. CI tự phát hành version mới từ main sau khi build/test thành công, không ghi đè release cũ. Cần tăng version Cargo.toml cho mỗi bản mới. Bản cũ hơn v0.2.2 cần cập nhật thủ công một lần.
