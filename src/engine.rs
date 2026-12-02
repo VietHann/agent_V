@@ -82,6 +82,53 @@ pub async fn local_read(text:&str)->Result<String,&'static str>{
     let rows=results.iter().map(|r|serde_json::json!({"tool":name(r.tool),"quality":match r.quality{Quality::Available=>"available",Quality::Partial=>"partial",Quality::Unavailable=>"unavailable"},"retried":r.retried,"text":r.text})).collect::<Vec<_>>();
     Ok(serde_json::json!({"elapsed_ms":started.elapsed().as_millis() as u64,"results":rows,"summary":format_results(&results,true)}).to_string())
 }
+// Deterministic local planner, reader and evaluator. No LLM, shell or external app execution.
+fn assessment_plan(text:&str)->Result<Vec<Intent>,&'static str>{
+    if text.len()>2048{return Err("Yêu cầu quá dài");}
+    let items=intent::local_plan(text);
+    if !valid_plan(&items)||items.contains(&Intent::Help){return Err("Chỉ chấp nhận tối đa ba công cụ giám sát rõ ràng.");}
+    Ok(items)
+}
+pub fn assessment_preview(text:&str)->Result<String,&'static str>{
+    let items=assessment_plan(text)?;
+    let rows=items.iter().map(|i|serde_json::json!({"tool":name(*i),"allowed":crate::store::permitted(&[*i])})).collect::<Vec<_>>();
+    Ok(serde_json::json!({"source":"local_rules","network_used":false,"executed":false,"allowed":crate::store::permitted(&items),"tools":rows}).to_string())
+}
+async fn timed_read(item:Intent)->Result<(ToolResult,u64),&'static str>{
+    let start=Instant::now();
+    if !crate::store::permitted(&[item]){return Err("Quyền công cụ đã thay đổi.");}
+    let row=collect(&[item]).await.into_iter().next().ok_or("Không có kết quả công cụ.")?;
+    Ok((row,start.elapsed().as_millis() as u64))
+}
+fn assessment_report(rows:Vec<(ToolResult,u64)>,mode:&str,elapsed:u64)->serde_json::Value{
+    let available=rows.iter().filter(|(r,_)|r.quality==Quality::Available).count();
+    let partial=rows.iter().filter(|(r,_)|r.quality==Quality::Partial).count();
+    let unavailable=rows.len()-available-partial;
+    let retry_count=rows.iter().filter(|(r,_)|r.retried).count();
+    let results=rows.iter().map(|(r,ms)|serde_json::json!({"tool":name(r.tool),"quality":match r.quality{Quality::Available=>"available",Quality::Partial=>"partial",Quality::Unavailable=>"unavailable"},"elapsed_ms":ms,"retried":r.retried,"text":r.text})).collect::<Vec<_>>();
+    let missing=rows.iter().filter(|(r,_)|r.quality!=Quality::Available).map(|(r,_)|name(r.tool)).collect::<Vec<_>>();
+    serde_json::json!({"source":"local_rules","network_used":false,"executed":true,"mode":mode,"elapsed_ms":elapsed,"available":available,"partial":partial,"unavailable":unavailable,"retry_count":retry_count,"complete":available==rows.len()&&!rows.is_empty(),"incomplete_tools":missing,"results":results})
+}
+pub async fn assess_local(text:&str,mode:&str)->Result<String,&'static str>{
+    if !matches!(mode,"sequential"|"parallel"){return Err("Chế độ không hợp lệ.");}
+    let items=assessment_plan(text)?;
+    if !crate::store::permitted(&items){return Err("Kế hoạch chứa công cụ bị tắt.");}
+    let started=Instant::now();
+    let work=async{
+        let mut rows=Vec::new();
+        if mode=="parallel"&&items.len()>=2{
+            let (a,b)=tokio::join!(timed_read(items[0]),timed_read(items[1]));
+            rows.push(a?);rows.push(b?);
+            if items.len()==3{rows.push(timed_read(items[2]).await?);}
+        }else{
+            for &item in &items{rows.push(timed_read(item).await?);}
+        }
+        Ok::<_,&'static str>(rows)
+    };
+    let rows=tokio::time::timeout(Duration::from_secs(15),work).await.map_err(|_|"Hết thời gian đánh giá.")??;
+    if !crate::store::permitted(&items){return Err("Quyền đã thay đổi; không trả dữ liệu.");}
+    Ok(assessment_report(rows,mode,started.elapsed().as_millis() as u64).to_string())
+}
 pub fn format_results(results:&[ToolResult],detailed:bool)->String{
     if results.is_empty(){return "Yêu cầu không được hỗ trợ.".into();}
     if results.len()==1 && results[0].tool==Intent::Help{return results[0].text.clone();}
@@ -211,6 +258,16 @@ mod tests{
         assert!(!valid_plan(&[Intent::Status,Intent::Cpu]));
         assert!(!valid_plan(&[Intent::Help,Intent::Battery]));
         assert!(!valid_plan(&[Intent::Unknown]));
+    }
+    #[test] fn assessment_quality_report(){
+        let rows=vec![(ToolResult{tool:Intent::Cpu,text:"CPU: 5%".into(),quality:Quality::Available,retried:false},200),
+        (ToolResult{tool:Intent::Battery,text:"Pin: không phát hiện".into(),quality:Quality::Unavailable,retried:true},210)];
+        let report=assessment_report(rows,"parallel",210);
+        assert_eq!(report["available"],1);assert_eq!(report["unavailable"],1);
+        assert_eq!(report["retry_count"],1);assert_eq!(report["complete"],false);
+        assert_eq!(report["incomplete_tools"][0],"BATTERY");
+        assert!(assessment_plan("check cpu and ram").is_ok());
+        assert!(assessment_plan("check cpu and run shell").is_err());
     }
     #[test] fn closed_plans(){
         assert_eq!(plan("CPU,RAM"),vec![Intent::Cpu,Intent::Memory]);

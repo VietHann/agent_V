@@ -205,6 +205,20 @@ def preference_choice(prefs, key, choices, default):
     return value if type(value) is int and value in choices else default
 
 
+def format_assessment(data):
+    if not data.get("executed"):
+        rows = [r["tool"] + " | " + ("Cho phép" if r["allowed"] else "Bị tắt") for r in data["tools"]]
+        return "Kế hoạch cục bộ — chưa đọc chỉ số\n" + "\n".join(rows) + "\n" + ("Có thể chạy" if data["allowed"] else "Không được phép chạy")
+    lines = ["Đánh giá cục bộ | " + data["mode"] + " | " + str(data["elapsed_ms"]) + " ms",
+             "Đầy đủ: " + str(data["available"]) + " | Một phần: " + str(data["partial"]) + " | Không khả dụng: " + str(data["unavailable"]),
+             "Số công cụ thử lại: " + str(data["retry_count"])]
+    for row in data["results"]:
+        lines.append(row["tool"] + " | " + row["quality"] + " | " + str(row["elapsed_ms"]) + " ms\n" + row["text"])
+    if data["incomplete_tools"]:
+        lines.append("Chưa đủ dữ liệu: " + ", ".join(data["incomplete_tools"]))
+    return "\n\n".join(lines)
+
+
 class Dashboard(Gtk.Window):
     def __init__(self):
         super().__init__(title="Agent V — Trung tâm quản lý")
@@ -535,6 +549,18 @@ class Dashboard(Gtk.Window):
         self.button(tasks, "Làm mới lịch sử", lambda: self.run([AGENT, "--tasks"], output=self.task_result))
         self.plan_text = Gtk.Entry(placeholder_text="kiểm tra CPU và RAM")
         tasks.pack_start(self.plan_text, False, False, 0)
+        self.assessment_mode = Gtk.ComboBoxText()
+        self.assessment_mode.append("sequential", "Tuần tự")
+        self.assessment_mode.append("parallel", "Song song (tối đa 2 công cụ)")
+        self.assessment_mode.set_active_id("sequential")
+        tasks.pack_start(self.assessment_mode, False, False, 0)
+        self.assessment_result = Gtk.Label(label="Chưa có báo cáo đánh giá.", xalign=0)
+        self.assessment_result.set_line_wrap(True)
+        self.assessment_result.set_selectable(True)
+        tasks.pack_start(self.assessment_result, False, False, 0)
+        self.button(tasks, "Kiểm tra quyền từng bước trong kế hoạch", lambda: self.run_assessment(True))
+        self.button(tasks, "Đánh giá và tổng hợp chỉ số", lambda: self.run_assessment(False))
+        self.label(tasks, "Bộ điều phối chỉ đọc tối đa ba chỉ số cục bộ; không gọi AI hoặc chạy ứng dụng khác.")
         self.button(tasks, "Đọc chỉ số ngay tại máy (JSON)", lambda: self.run([AGENT, "--read-local", self.plan_text.get_text().strip()], output=self.task_result))
         self.button(tasks, "Xem trước kế hoạch giám sát", lambda: self.run([AGENT, "--plan-preview", self.plan_text.get_text().strip()], output=self.task_result))
         self.button(tasks, "Tạo chuỗi tác vụ giám sát", self.submit_plan)
@@ -1039,6 +1065,33 @@ class Dashboard(Gtk.Window):
         app = self.local_apps[index]
         support = "file" if app.supports_files() else ("URI" if app.supports_uris() else "không khai báo")
         self.app_detail.set_text(app.get_display_name() + " | Desktop ID: " + (app.get_id() or "không rõ") + "\n" + (app.get_description() or "Không có mô tả")[:250] + "\nWorkspace: " + support + " | Chưa xác minh API điều phối.")
+
+    def run_assessment(self, preview):
+        if self.busy or self.closing:
+            return
+        text = self.plan_text.get_text().strip()
+        if not text or len(text.encode("utf-8")) > 2048:
+            self.notice.set_text("Nhập yêu cầu giám sát hợp lệ.")
+            return
+        args = [AGENT, "--assessment-preview", text] if preview else [AGENT, "--assess-local", self.assessment_mode.get_active_id(), text]
+        self.assessment_result.set_text("Đang kiểm tra kế hoạch..." if preview else "Đang đọc chỉ số...")
+        self.set_busy(True)
+        def worker():
+            try:
+                data = json.loads(subprocess.check_output(args, text=True, timeout=20, stderr=subprocess.DEVNULL))
+                GLib.idle_add(self.receive_metadata, self.show_assessment, data)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                GLib.idle_add(self.assessment_failed)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def assessment_failed(self):
+        if not self.closing:
+            self.set_busy(False)
+            self.assessment_result.set_text("Kế hoạch không hợp lệ, quyền bị tắt hoặc đọc chỉ số thất bại.")
+        return False
+
+    def show_assessment(self, data):
+        self.assessment_result.set_text(format_assessment(data))
 
     def read_metadata(self, command, callback, timeout=8):
         if self.busy or self.closing:

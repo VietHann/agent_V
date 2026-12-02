@@ -110,6 +110,14 @@ async fn main() -> std::process::ExitCode {
         };
         return match result{Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Không có dữ liệu tổng hợp được phép.");std::process::ExitCode::FAILURE}};
     }
+    if arg.as_deref()==Some("--assessment-preview"){
+        if args.len()!=2{return std::process::ExitCode::FAILURE;}
+        return match engine::assessment_preview(&args[1]){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
+    }
+    if arg.as_deref()==Some("--assess-local"){
+        if args.len()!=3{return std::process::ExitCode::FAILURE;}
+        return match engine::assess_local(&args[2],&args[1]).await{Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
+    }
     if arg.as_deref()==Some("--read-local"){
         if args.len()!=2{eprintln!("Cần một yêu cầu giám sát");return std::process::ExitCode::FAILURE;}
         return match engine::local_read(&args[1]).await{Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};

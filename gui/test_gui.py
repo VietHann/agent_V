@@ -57,6 +57,10 @@ class LocalDiagnosticsTests(unittest.TestCase):
         self.assertEqual(gui.preference_choice({"x": 15}, "x", (5,15,30), 5), 15)
         for value in (True, "15", 100, None):
             self.assertEqual(gui.preference_choice({"x": value}, "x", (5,15,30), 5), 5)
+    def test_assessment_preview_formats_denial(self):
+        text = gui.format_assessment({"executed":False,"allowed":False,"tools":[{"tool":"CPU","allowed":False}]})
+        self.assertIn("Bị tắt", text)
+        self.assertIn("chưa đọc chỉ số", text)
     def test_ui_preferences_roundtrip(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
             self.assertEqual(gui.load_ui_preferences(), {})
