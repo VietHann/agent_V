@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS jobs(
  attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
  result TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state,due,priority);
+CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY, plan TEXT NOT NULL, interval_seconds INTEGER NOT NULL, next_due INTEGER NOT NULL, priority INTEGER NOT NULL, max_attempts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS policy(tool TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, plan TEXT NOT NULL, delivered INTEGER NOT NULL);
@@ -91,6 +92,39 @@ fn enqueue(db:&mut Connection,plan:&str,delay:i64,priority:i64,max_attempts:i64)
  tx.execute("INSERT INTO jobs(id,plan,priority,due,created,updated,state,max_attempts) VALUES(?1,?2,?3,?4,?5,?5,'QUEUED',?6)",params![id,encode(&items),priority,t+delay,t,max_attempts])?;
  tx.commit()?;Ok(id)
 }
+#[derive(Serialize)]
+struct Schedule{id:String,plan:String,interval_seconds:i64,next_due:i64,priority:i64,max_attempts:i64}
+fn schedules(db:&Connection)->Result<Vec<Schedule>>{
+ let mut q=db.prepare("SELECT id,plan,interval_seconds,next_due,priority,max_attempts FROM schedules ORDER BY next_due,id")?;
+ let rows=q.query_map([],|r|Ok(Schedule{id:r.get(0)?,plan:r.get(1)?,interval_seconds:r.get(2)?,next_due:r.get(3)?,priority:r.get(4)?,max_attempts:r.get(5)?}))?;
+ Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+fn add_schedule(db:&mut Connection,plan:&str,interval:i64,priority:i64,attempts:i64)->Result<String>{
+ let items=engine::plan(plan);
+ if items.is_empty()||items.contains(&Intent::Help)||!(60..=2592000).contains(&interval)||!(0..=9).contains(&priority)||!(1..=3).contains(&attempts){return Err("Lịch giám sát không hợp lệ".into());}
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ if !allowed(&tx,&items)?{return Err("Tool bị tắt".into());}
+ let count:i64=tx.query_row("SELECT count(*) FROM schedules",[],|r|r.get(0))?;
+ if count>=20{return Err("Tối đa 20 lịch".into());}
+ let id=uuid::Uuid::new_v4().to_string();
+ tx.execute("INSERT INTO schedules VALUES(?1,?2,?3,?4,?5,?6)",params![id,encode(&items),interval,now()+interval,priority,attempts])?;
+ tx.commit()?;Ok(id)
+}
+fn tick_schedules(db:&mut Connection,t:i64)->Result<()>{
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ let due=schedules(&tx)?;
+ for schedule in due.into_iter().filter(|s|s.next_due<=t){
+  let items=engine::plan(&schedule.plan);
+  let count:i64=tx.query_row("SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')",[],|r|r.get(0))?;
+  if count<100 && !items.contains(&Intent::Help) && allowed(&tx,&items)?{
+   let id=uuid::Uuid::new_v4().to_string();
+   tx.execute("INSERT INTO jobs(id,plan,priority,due,created,updated,state,max_attempts) VALUES(?1,?2,?3,?4,?4,?4,'QUEUED',?5)",params![id,encode(&items),schedule.priority,t,schedule.max_attempts])?;
+  }
+  // Coalesce missed intervals after sleep; never create a backlog.
+  tx.execute("UPDATE schedules SET next_due=?1 WHERE id=?2",params![t+schedule.interval_seconds.clamp(60,2592000),schedule.id])?;
+ }
+ tx.commit()?;Ok(())
+}
 fn claim(db:&mut Connection,t:i64)->Result<Option<Job>>{
  let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
  // An expired lease can be recovered only for the same bounded read-only plan.
@@ -118,6 +152,7 @@ pub async fn worker(){
   match open(){
    Ok(mut db)=>{
     if now()-last_prune>=3600{if prune(&db).is_ok(){last_prune=now();}}
+    if tick_schedules(&mut db,now()).is_err(){eprintln!("Không cập nhật được lịch giám sát.");}
     match claim(&mut db,now()){
      Ok(Some(j))=>{
       let items=engine::plan(&j.plan);
@@ -149,7 +184,7 @@ fn export(db:&Connection,backup:bool)->Result<PathBuf>{
  let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path)?;
  let result=(||->Result<()>{
   if backup{drop(file);db.execute("VACUUM INTO ?1",[path.to_str().ok_or("Đường dẫn không hợp lệ")?])?;}
-  else{let data=serde_json::json!({"jobs":jobs(db,2100)?,"history_summary":history(db)?});file.write_all(&serde_json::to_vec_pretty(&data)?)?;file.sync_all()?;}
+  else{let data=serde_json::json!({"jobs":jobs(db,2100)?,"history_summary":history(db)?,"schedules":schedules(db)?});file.write_all(&serde_json::to_vec_pretty(&data)?)?;file.sync_all()?;}
   Ok(())
  })();
  if let Err(e)=result{let _=fs::remove_file(&path);return Err(e);}
@@ -166,6 +201,9 @@ pub fn command(args:&[String])->Result<String>{
    let plan:String=db.query_row("SELECT plan FROM jobs WHERE id=?1 AND state='FAILED'",[id],|r|r.get(0))?;
    Ok(format!("Đã tạo tác vụ retry: {}",enqueue(&mut db,&plan,0,5,2)?))
   }
+  ["--schedule-list"]=>{let rows=schedules(&db)?;Ok(if rows.is_empty(){"Chưa có lịch định kỳ".into()}else{rows.into_iter().map(|s|format!("{} | {} | mỗi {} giây | next {} | ưu tiên {}",s.id,s.plan,s.interval_seconds,s.next_due,s.priority)).collect::<Vec<_>>().join("\n")})}
+  ["--schedule-add",plan,interval,priority,attempts]=>Ok(format!("Đã tạo lịch: {}",add_schedule(&mut db,plan,interval.parse()?,priority.parse()?,attempts.parse()?)?)),
+  ["--schedule-remove",id]=>{if db.execute("DELETE FROM schedules WHERE id=?1",[id])?!=1{return Err("Không tìm thấy lịch".into());}Ok("Đã dừng lịch tương lai; tác vụ đã tạo vẫn nằm trong queue.".into())}
   ["--policy"]=>{let mut lines=Vec::new();for tool in ["STATUS","CPU","RAM","SWAP","BATTERY","TEMP","LOAD","UPTIME","HELP"]{lines.push(format!("{tool}: {}",if allowed(&db,&[engine::from_name(tool)])?{"ON"}else{"OFF"}));}Ok(lines.join("\n"))}
   ["--policy-set",tool,state]=>{
    if engine::from_name(tool)==Intent::Unknown||*tool=="HELP"||!matches!(*state,"on"|"off"){return Err("Tool hoặc trạng thái không hợp lệ".into());}
@@ -196,6 +234,15 @@ mod tests{
   let mut c=db();c.execute("INSERT INTO policy VALUES('CPU',0)",[]).unwrap();
   assert!(!allowed(&c,&[Intent::Status]).unwrap());
   assert!(enqueue(&mut c,"CPU",0,1,1).is_err());assert!(enqueue(&mut c,"EXEC",0,1,1).is_err());assert!(enqueue(&mut c,"RAM",0,1,1).is_ok());
+ }
+ #[test]fn schedules_coalesce_and_respect_policy(){
+  let mut c=db();let id=add_schedule(&mut c,"CPU",60,5,2).unwrap();
+  tick_schedules(&mut c,now()+3600).unwrap();
+  assert_eq!(jobs(&c,20).unwrap().len(),1);
+  tick_schedules(&mut c,now()+3601).unwrap();assert_eq!(jobs(&c,20).unwrap().len(),1);
+  c.execute("INSERT INTO policy VALUES('CPU',0)",[]).unwrap();
+  tick_schedules(&mut c,now()+7200).unwrap();assert_eq!(jobs(&c,20).unwrap().len(),1);
+  c.execute("DELETE FROM schedules WHERE id=?1",[id]).unwrap();assert!(schedules(&c).unwrap().is_empty());
  }
  #[test]fn delayed_jobs_not_claimed(){
   let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());

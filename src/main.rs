@@ -21,11 +21,13 @@ fn authorized(message: &Message, owner: i64, now: u64) -> bool {
         && now.saturating_sub(message.date) <= 180
 }
 
-async fn resolve(text: &str,last_ai:&mut Option<std::time::Instant>,memory:&engine::Memory,plugins:&engine::Plugins)->Result<Vec<Intent>,String>{
+async fn resolve(text: &str,last_ai:&mut Option<std::time::Instant>,memory:&engine::Memory)->Result<Vec<Intent>,String>{
     if let Some(plan)=memory.recall(text){return Ok(plan);}
     let i=intent::parse(text);
     if i!=Intent::Unknown{return Ok(vec![i]);}
-    if let Some(i)=plugins.resolve(text){return Ok(vec![i]);}
+    if text.trim().starts_with("/p_"){
+        return Ok(engine::plugins().ok().and_then(|p|p.resolve(text)).into_iter().collect());
+    }
     if !text.starts_with('/') && std::env::var("AGENT_V_GPT").as_deref()==Ok("1"){
         if last_ai.is_some_and(|t|t.elapsed()<Duration::from_secs(15)){return Err("Vui lòng thử lại sau 15 giây.".into());}
         *last_ai=Some(std::time::Instant::now());
@@ -39,7 +41,6 @@ async fn run(bot: Bot, owner: i64) {
     let mut retry = 1;
     let mut last_ai = None;
     let mut memory=engine::Memory::default();
-    let plugins=engine::plugins().unwrap_or_else(|_|{eprintln!("Manifest plugin không hợp lệ; bỏ qua plugin.");engine::Plugins::default()});
     let mut journal=tasks::Journal::open().ok();
     loop {
         match bot.updates(offset).await {
@@ -59,7 +60,7 @@ async fn run(bot: Bot, owner: i64) {
                     }
                     let Some(text) = message.text else { continue };
                     if text.len() > 2048 { continue; }
-                    let plan=resolve(&text,&mut last_ai,&memory,&plugins).await;
+                    let plan=resolve(&text,&mut last_ai,&memory).await;
                     let (response,id,menu,observed)=match plan{
                         Ok(plan) if !plan.is_empty() && store::permitted(&plan)=>{
                             let id=journal.as_mut().map(|j|j.start(&plan));
@@ -89,8 +90,11 @@ async fn run(bot: Bot, owner: i64) {
 async fn main() -> std::process::ExitCode {
     let args:Vec<String>=std::env::args().skip(1).collect();
     let arg = args.first().cloned();
-    if matches!(arg.as_deref(),Some("--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
+    if matches!(arg.as_deref(),Some("--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
         return match store::command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Lệnh dữ liệu/tác vụ thất bại. Kiểm tra tham số, quyền file và docs/REQUIREMENTS.md.");std::process::ExitCode::FAILURE}};
+    }
+    if matches!(arg.as_deref(),Some("--plugin-set"|"--plugin-remove")){
+        return match engine::plugin_command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
     }
     if let Some(command @ ("--gpt-login" | "--gpt-models" | "--gpt-logout" | "--gpt-check")) = arg.as_deref() {
         return match chatgpt::local_command(command).await {

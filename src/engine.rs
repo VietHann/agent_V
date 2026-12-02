@@ -1,7 +1,7 @@
 //! Closed, read-only tool registry. No dynamic execution, paths or shell input.
 use crate::{health, intent::{self,Intent}};
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path, time::{Duration,Instant}};
+use std::{collections::BTreeMap, fs, io::Write, os::unix::fs::{PermissionsExt,DirBuilderExt,OpenOptionsExt}, path::{Path,PathBuf}, time::{Duration,Instant}};
 
 const TOOLS: &[(&str,Intent,&str)] = &[
     ("STATUS",Intent::Status,"system"), ("CPU",Intent::Cpu,"system"),
@@ -92,9 +92,40 @@ impl Plugins {
     pub fn resolve(&self,text:&str)->Option<Intent>{self.aliases.get(text.trim()).copied()}
     pub fn list(&self)->String{self.aliases.iter().map(|(k,v)|format!("{k} → {}",name(*v))).collect::<Vec<_>>().join("\n")}
 }
-pub fn plugins()->Result<Plugins,&'static str>{
+fn plugin_path()->Result<PathBuf,&'static str>{
     let home=std::env::var_os("HOME").ok_or("Thiếu HOME")?;
-    Plugins::load(&Path::new(&home).join(".config/agent-v/plugins.json"))
+    Ok(Path::new(&home).join(".config/agent-v/plugins.json"))
+}
+pub fn plugins()->Result<Plugins,&'static str>{Plugins::load(&plugin_path()?)}
+fn edit_plugins(path:&Path,alias:&str,target:Option<&str>)->Result<(),&'static str>{
+    let mut p=Plugins::load(path)?;
+    if let Some(target)=target{
+        let item=Plugins::parse(&serde_json::json!({"aliases":{(alias):target}}).to_string())?;
+        p.aliases.extend(item.aliases);
+    }else if p.aliases.remove(alias).is_none(){return Err("Alias không tồn tại");}
+    let names:BTreeMap<_,_>=p.aliases.iter().map(|(k,i)|(k.as_str(),name(*i))).collect();
+    let data=serde_json::to_vec_pretty(&serde_json::json!({"aliases":names})).map_err(|_|"Không mã hóa được plugin")?;
+    Plugins::parse(std::str::from_utf8(&data).map_err(|_|"UTF-8")?)?;
+    let dir=path.parent().ok_or("Thiếu thư mục plugin")?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_|"Không tạo được thư mục")?;
+    let meta=fs::symlink_metadata(dir).map_err(|_|"Không đọc được thư mục")?;
+    if !meta.is_dir()||meta.permissions().mode()&0o077!=0{return Err("Thư mục plugin cần quyền 0700");}
+    let tmp=dir.join(format!(".plugins-{}.tmp",uuid::Uuid::new_v4()));
+    let outcome=(||{
+        let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp).map_err(|_|"Không tạo được manifest")?;
+        f.write_all(&data).and_then(|_|f.sync_all()).map_err(|_|"Không ghi được manifest")?;
+        fs::rename(&tmp,path).map_err(|_|"Không cập nhật được manifest")
+    })();
+    if outcome.is_err(){let _=fs::remove_file(tmp);}outcome
+}
+pub fn plugin_command(args:&[String])->Result<String,&'static str>{
+    let path=plugin_path()?;
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(){
+        ["--plugin-set",alias,target]=>edit_plugins(&path,alias,Some(target))?,
+        ["--plugin-remove",alias]=>edit_plugins(&path,alias,None)?,
+        _=>return Err("Tham số plugin không hợp lệ"),
+    }
+    Ok("Đã cập nhật alias plugin".into())
 }
 
 #[cfg(test)]
@@ -110,6 +141,16 @@ mod tests{
         assert!(Plugins::parse(r#"{"aliases":{"/p_run":"SHELL"}}"#).is_err());
         assert!(Plugins::parse(r#"{"aliases":{},"command":"id"}"#).is_err());
         assert!(Plugins::parse(r#"{"aliases":{"/status":"CPU"}}"#).is_err());
+    }
+    #[test] fn plugin_edit_roundtrip(){
+        let dir=std::env::temp_dir().join(format!("agent-v-plugin-test-{}",uuid::Uuid::new_v4()));
+        let path=dir.join("plugins.json");
+        edit_plugins(&path,"/p_pin",Some("BATTERY")).unwrap();
+        assert_eq!(Plugins::load(&path).unwrap().resolve("/p_pin"),Some(Intent::Battery));
+        assert!(edit_plugins(&path,"/p_bad",Some("EXEC")).is_err());
+        edit_plugins(&path,"/p_pin",None).unwrap();
+        assert!(Plugins::load(&path).unwrap().resolve("/p_pin").is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn memory_only_explicit(){
         let mut m=Memory::default();m.remember(&[Intent::Cpu]);

@@ -7,6 +7,7 @@ Thay đổi đang phát triển nằm trong Unreleased; không phải thông bá
 ### Added
 - SQLite cục bộ: queue giám sát, delayed jobs, priority, retry, cancellation, lease recovery, quyền tool và lịch sử metadata.
 - GUI quản lý queue, quyền, retention, export JSON và backup SQLite.
+- Lịch giám sát định kỳ có giới hạn, gộp lượt bỏ lỡ, và Plugin Manager cho alias chỉ đọc.
 - Trang Giới thiệu, lệnh --about, metadata commit và loại build.
 - Hiển thị nội dung và thời điểm phát hành khi kiểm tra cập nhật.
 

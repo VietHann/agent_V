@@ -195,6 +195,14 @@ class Dashboard(Gtk.Window):
         self.button(tasks, "Hủy tác vụ", lambda: self.run([AGENT, "--task-cancel", self.task_id.get_text().strip()], output=self.task_result))
         self.button(tasks, "Thử lại tác vụ thất bại", lambda: self.run([AGENT, "--task-retry", self.task_id.get_text().strip()], output=self.task_result))
 
+        self.label(tasks, "Lịch định kỳ: khoảng thời gian tối thiểu 60 giây. Dùng tool và ưu tiên đã chọn ở trên.")
+        self.schedule_interval = Gtk.SpinButton.new_with_range(60, 2592000, 60)
+        self.schedule_interval.set_value(3600)
+        tasks.pack_start(self.schedule_interval, False, False, 0)
+        self.button(tasks, "Tạo lịch định kỳ", lambda: self.run([AGENT, "--schedule-add", self.queue_plan.get_active_text(), str(self.schedule_interval.get_value_as_int()), str(self.queue_priority.get_value_as_int()), "2"], output=self.task_result))
+        self.button(tasks, "Danh sách lịch định kỳ", lambda: self.run([AGENT, "--schedule-list"], output=self.task_result))
+        self.button(tasks, "Dừng lịch theo ID ở trên", lambda: self.run([AGENT, "--schedule-remove", self.task_id.get_text().strip()], output=self.task_result))
+
         data = self.page(stack, "data", "Dữ liệu & quyền")
         self.data_result = Gtk.Label(label="SQLite cục bộ; chỉ lưu lịch sử metadata công cụ, không lưu prompt.", xalign=0)
         self.data_result.set_selectable(True)
@@ -223,7 +231,16 @@ class Dashboard(Gtk.Window):
         plugins.pack_start(self.tool_result, False, False, 0)
         self.button(plugins, "Danh sách tools", lambda: self.run([AGENT, "--tools"], output=self.tool_result))
         self.button(plugins, "Danh sách alias plugin", lambda: self.run([AGENT, "--plugins"], output=self.tool_result))
-        self.label(plugins, "Plugin dạng khai báo tại ~/.config/agent-v/plugins.json; chỉ ánh xạ alias đến tool có sẵn, không nạp mã thực thi.")
+        self.label(plugins, "Plugin dạng khai báo: chỉ ánh xạ alias đến tool có sẵn, không nạp mã thực thi.")
+        self.alias_entry = Gtk.Entry(placeholder_text="/p_pin")
+        plugins.pack_start(self.alias_entry, False, False, 0)
+        self.alias_tool = Gtk.ComboBoxText()
+        for tool in ("STATUS", "CPU", "RAM", "SWAP", "BATTERY", "TEMP", "LOAD", "UPTIME"):
+            self.alias_tool.append_text(tool)
+        self.alias_tool.set_active(0)
+        plugins.pack_start(self.alias_tool, False, False, 0)
+        self.button(plugins, "Thêm / sửa alias", lambda: self.run([AGENT, "--plugin-set", self.alias_entry.get_text().strip(), self.alias_tool.get_active_text()], output=self.tool_result))
+        self.button(plugins, "Xóa alias", lambda: self.run([AGENT, "--plugin-remove", self.alias_entry.get_text().strip()], output=self.tool_result))
 
         updates = self.page(stack, "updates", "Cập nhật")
         self.update_result = Gtk.Label(label="Kiểm tra bản phát hành chính thức.", xalign=0)
