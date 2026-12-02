@@ -53,6 +53,10 @@ class LocalDiagnosticsTests(unittest.TestCase):
         self.assertIn("Chưa xác minh", gui.handoff_review("manual report"))
         with self.assertRaises(ValueError):
             gui.handoff_review("x"*8193)
+    def test_preference_choices(self):
+        self.assertEqual(gui.preference_choice({"x": 15}, "x", (5,15,30), 5), 15)
+        for value in (True, "15", 100, None):
+            self.assertEqual(gui.preference_choice({"x": value}, "x", (5,15,30), 5), 5)
     def test_ui_preferences_roundtrip(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
             self.assertEqual(gui.load_ui_preferences(), {})

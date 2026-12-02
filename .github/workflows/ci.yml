@@ -68,6 +68,7 @@ jobs:
           /usr/bin/python3 -m py_compile gui/gui.py
           HOME="$(mktemp -d)" /usr/bin/python3 gui/test_gui.py
           HOME="$(mktemp -d)" xvfb-run -a /usr/bin/python3 gui/gui.py --smoke-test
+          HOME="$(mktemp -d)" xvfb-run -a /usr/bin/python3 gui/test_interaction.py
       - name: Check formatting (report only until source is formatted)
         continue-on-error: true
         run: cargo fmt --all -- --check

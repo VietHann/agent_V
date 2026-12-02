@@ -200,6 +200,11 @@ def handoff_review(result):
     return "Đã nhận nội dung do người dùng nhập (" + str(len(result.encode("utf-8"))) + " byte). Chưa xác minh kết quả hoặc tác vụ thực tế."
 
 
+def preference_choice(prefs, key, choices, default):
+    value = prefs.get(key, default)
+    return value if type(value) is int and value in choices else default
+
+
 class Dashboard(Gtk.Window):
     def __init__(self):
         super().__init__(title="Agent V — Trung tâm quản lý")
@@ -213,6 +218,8 @@ class Dashboard(Gtk.Window):
         self.tray_icon = None
         self.tray_menu = None
         self.hidden_to_tray = False
+        self.window_minimized = False
+        self.connect("window-state-event", self.on_window_state)
         self.journal_busy = False
         self.connect('delete-event', self.on_window_delete)
         self.event_busy = False
@@ -258,13 +265,17 @@ class Dashboard(Gtk.Window):
         self.live_metrics = Gtk.Label(label="Chưa có mẫu realtime", xalign=0)
         self.live_metrics.set_line_wrap(True)
         overview.pack_start(self.live_metrics, False, False, 0)
-        self.live = Gtk.CheckButton(label="Theo dõi realtime (5 giây, chỉ khi ở Tổng quan)")
-        self.live.set_active(True)
+        self.live = Gtk.CheckButton(label="Theo dõi realtime (chỉ khi ở Tổng quan)")
+        self.live.set_active(self.ui_preferences.get("live_metrics", True) is True)
+        self.live.connect("toggled", self.save_live_preference)
         overview.pack_start(self.live, False, False, 0)
         self.metric_busy = False
         self.metric_stack = stack
-        self.metric_timer = GLib.timeout_add_seconds(5, self.refresh_metrics)
-        self.connect("destroy", lambda *_: GLib.source_remove(self.metric_timer))
+        self.metric_interval = preference_choice(self.ui_preferences, "metric_interval", (5, 15, 30), 5)
+        self.metric_timer = GLib.timeout_add_seconds(self.metric_interval, self.refresh_metrics)
+        self.cached_history = None
+        self.cached_history_at = 0.0
+        self.chart_limit = preference_choice(self.ui_preferences, "chart_limit", (15, 30, 60), 60)
         self.resource_alerts = Gtk.Label(label="Cảnh báo: chưa có dữ liệu service", xalign=0)
         self.resource_alerts.set_line_wrap(True)
         overview.pack_start(self.resource_alerts, False, False, 0)
@@ -274,7 +285,10 @@ class Dashboard(Gtk.Window):
         self.chart = Gtk.DrawingArea()
         self.chart.set_size_request(-1, 150)
         self.chart.connect("draw", self.draw_resources)
+        self.chart.set_no_show_all(True)
+        self.chart.set_visible(self.ui_preferences.get("show_chart", True) is True)
         overview.pack_start(self.chart, False, False, 0)
+        self.button(overview, "Làm mới chỉ số ngay (cả lịch sử)", lambda: self.refresh_metrics(True))
         overview.pack_start(self.resource_history, False, False, 0)
         self.service = Gtk.Label(label="Chưa kiểm tra service", xalign=0)
         overview.pack_start(self.service, False, False, 0)
@@ -390,7 +404,7 @@ class Dashboard(Gtk.Window):
         self.integration_auto.connect("toggled", self.save_integration_preference)
         integrations.pack_start(self.integration_auto, False, False, 0)
         self.app_monitor = Gio.AppInfoMonitor.get()
-        self.app_monitor.connect("changed", self.on_apps_changed)
+        self.app_monitor_handler = self.app_monitor.connect("changed", self.on_apps_changed)
         self.apps = Gtk.ComboBoxText()
         integrations.pack_start(self.apps, False, False, 0)
         self.local_apps = []
@@ -515,7 +529,8 @@ class Dashboard(Gtk.Window):
         self.button(tasks, "Làm mới bảng trạng thái tác vụ", self.refresh_queue)
         self.queue_auto = Gtk.CheckButton(label="Tự làm mới hàng đợi mỗi 5 giây khi mở trang Tác vụ")
         tasks.pack_start(self.queue_auto, False, False, 0)
-        self.queue_auto.set_active(True)
+        self.queue_auto.set_active(self.ui_preferences.get("queue_auto", True) is True)
+        self.queue_auto.connect("toggled", self.save_queue_preference)
         self.queue_poll_busy = False
         self.button(tasks, "Làm mới lịch sử", lambda: self.run([AGENT, "--tasks"], output=self.task_result))
         self.plan_text = Gtk.Entry(placeholder_text="kiểm tra CPU và RAM")
@@ -684,6 +699,25 @@ class Dashboard(Gtk.Window):
         preferences.pack_start(self.tray_status, False, False, 0)
         self.button(preferences, "Thử thông báo desktop", lambda: self.notify_local("Agent V", "Thông báo thử nghiệm tại máy."))
         self.label(preferences, "Thiết lập giao diện và thông báo được lưu cục bộ. Chỉ thông báo khi GUI đang mở. Không gửi thông báo qua Telegram.")
+        self.label(preferences, "Chu kỳ lấy mẫu realtime (giây)")
+        self.metric_interval_select = Gtk.ComboBoxText()
+        for value in (5, 15, 30):
+            self.metric_interval_select.append(str(value), str(value) + " giây")
+        self.metric_interval_select.set_active_id(str(self.metric_interval))
+        self.metric_interval_select.connect("changed", self.change_metric_interval)
+        preferences.pack_start(self.metric_interval_select, False, False, 0)
+        self.label(preferences, "Phạm vi biểu đồ tài nguyên (số mẫu phút)")
+        self.chart_limit_select = Gtk.ComboBoxText()
+        for value in (15, 30, 60):
+            self.chart_limit_select.append(str(value), str(value) + " mẫu")
+        self.chart_limit_select.set_active_id(str(self.chart_limit))
+        self.chart_limit_select.connect("changed", self.change_chart_limit)
+        preferences.pack_start(self.chart_limit_select, False, False, 0)
+        self.chart_enabled = Gtk.CheckButton(label="Hiển thị biểu đồ CPU / RAM / GPU")
+        self.chart_enabled.set_active(self.ui_preferences.get("show_chart", True) is True)
+        self.chart_enabled.connect("toggled", self.change_chart_visibility)
+        preferences.pack_start(self.chart_enabled, False, False, 0)
+        self.label(preferences, "Dashboard tự ngừng lấy mẫu khi thu nhỏ cửa sổ. Lịch sử dùng cache tối đa 60 giây; thông báo đã bật vẫn hoạt động.")
 
         alerts = self.page(stack, "alerts", "Cảnh báo")
         self.label(alerts, "Tùy chỉnh ngưỡng từng chỉ số. TEMP 60–100°C; RAM/ổ đĩa 50–99%; pin 5–50%. Cảnh báo pin chỉ khi đang xả.")
@@ -867,8 +901,54 @@ class Dashboard(Gtk.Window):
             except OSError:
                 self.update_result.set_text("Không mở được Terminal.")
 
+    def on_window_state(self, _widget, event):
+        self.window_minimized = bool(event.new_window_state & Gdk.WindowState.ICONIFIED)
+        return False
+
+    def foreground_visible(self):
+        return not self.closing and not self.hidden_to_tray and not self.window_minimized
+
+    def save_live_preference(self, widget):
+        self.ui_preferences["live_metrics"] = widget.get_active()
+        self.persist_ui()
+
+    def save_queue_preference(self, widget):
+        self.ui_preferences["queue_auto"] = widget.get_active()
+        self.persist_ui()
+
+    def change_metric_interval(self, widget):
+        value = widget.get_active_id()
+        if value not in ("5", "15", "30"):
+            return
+        self.metric_interval = int(value)
+        self.ui_preferences["metric_interval"] = self.metric_interval
+        if self.metric_timer is not None:
+            GLib.source_remove(self.metric_timer)
+        self.metric_timer = GLib.timeout_add_seconds(self.metric_interval, self.refresh_metrics)
+        self.persist_ui()
+
+    def change_chart_limit(self, widget):
+        value = widget.get_active_id()
+        if value in ("15", "30", "60"):
+            self.chart_limit = int(value)
+            self.ui_preferences["chart_limit"] = self.chart_limit
+            if self.chart.get_visible():
+                self.chart.queue_draw()
+            self.persist_ui()
+
+    def change_chart_visibility(self, widget):
+        visible = widget.get_active()
+        self.chart.set_visible(visible)
+        self.ui_preferences["show_chart"] = visible
+        self.persist_ui()
+
     def shutdown_local(self, *_):
+        if self.closing:
+            return
         self.closing = True
+        if self.metric_timer is not None:
+            GLib.source_remove(self.metric_timer)
+            self.metric_timer = None
         if self.tray_icon is not None:
             self.tray_icon.set_visible(False)
             self.tray_icon = None
@@ -883,7 +963,7 @@ class Dashboard(Gtk.Window):
         if self.integration_timer is not None:
             GLib.source_remove(self.integration_timer)
         if getattr(self, "app_monitor", None) is not None:
-            self.app_monitor.disconnect_by_func(self.on_apps_changed)
+            self.app_monitor.disconnect(self.app_monitor_handler)
 
     def change_theme(self, widget):
         value = widget.get_active()
@@ -910,7 +990,7 @@ class Dashboard(Gtk.Window):
             cr.set_source_rgb(*rgb)
             cr.set_line_width(2)
             last = False
-            points = self.chart_points[-60:]
+            points = self.chart_points[-self.chart_limit:]
             for i, point in enumerate(points):
                 v = point.get(key)
                 if not isinstance(v, (int, float)):
@@ -1098,7 +1178,7 @@ class Dashboard(Gtk.Window):
     def poll_queue(self):
         if self.closing:
             return False
-        if not self.hidden_to_tray and self.queue_auto.get_active() and self.metric_stack.get_visible_child_name() == "tasks":
+        if self.foreground_visible() and self.queue_auto.get_active() and self.metric_stack.get_visible_child_name() == "tasks":
             self.refresh_queue()
         return True
 
@@ -1224,26 +1304,40 @@ class Dashboard(Gtk.Window):
             self.integration_metadata.set_text(text)
         return False
 
-    def refresh_metrics(self):
-        if self.hidden_to_tray or self.metric_busy or not self.live.get_active() or self.metric_stack.get_visible_child_name() != "overview":
+    def refresh_metrics(self, manual=False):
+        if not self.foreground_visible() or self.metric_busy or (not manual and not self.live.get_active()) or self.metric_stack.get_visible_child_name() != "overview":
             return True
         self.metric_busy = True
+        need_history = manual or self.cached_history is None or time.monotonic() - self.cached_history_at >= 60
+        cached = self.cached_history
         def worker():
+            sample, history = None, cached
+            fresh = False
             try:
                 sample = json.loads(subprocess.check_output([AGENT, "--metrics"], text=True, timeout=5, stderr=subprocess.DEVNULL))
-                history = json.loads(subprocess.check_output([AGENT, "--resource-history"], text=True, timeout=5, stderr=subprocess.DEVNULL))
-                GLib.idle_add(self.show_metrics, sample, history)
             except (OSError, ValueError, subprocess.SubprocessError):
-                GLib.idle_add(self.show_metrics, None, None)
+                pass
+            if need_history:
+                try:
+                    history = json.loads(subprocess.check_output([AGENT, "--resource-history"], text=True, timeout=5, stderr=subprocess.DEVNULL))
+                    fresh = True
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    history = None
+            GLib.idle_add(self.show_metrics, sample, history, fresh)
         threading.Thread(target=worker, daemon=True).start()
         return True
 
-    def show_metrics(self, sample, history):
+    def show_metrics(self, sample, history, fresh=False):
         self.metric_busy = False
         if self.closing:
             return False
+        if fresh:
+            self.cached_history = history
+            self.cached_history_at = time.monotonic()
         if sample is None:
             self.live_metrics.set_text("Không đọc được mẫu realtime.")
+            if history is None:
+                self.resource_alerts.set_text("Không đọc được lịch sử tài nguyên.")
             return False
         def fmt(key, unit="%"):
             value = sample.get(key)
@@ -1253,6 +1347,13 @@ class Dashboard(Gtk.Window):
             "\nGPU: " + str(sample.get("gpu_count", 0)) + " thiết bị | busy " + fmt("gpu") +
             "\nMạng: RX " + fmt("rx_bps", " B/s") + " | TX " + fmt("tx_bps", " B/s") +
             "\nSức khỏe pin: " + fmt("battery_health") + " | Nhiệt CPU: " + fmt("temp", " °C"))
+        if history is None:
+            self.resource_alerts.set_text("Không đọc được lịch sử tài nguyên; chỉ số realtime vẫn khả dụng.")
+            self.resource_history.set_text("Lịch sử chưa khả dụng.")
+            self.chart_points = []
+            if self.chart.get_visible():
+                self.chart.queue_draw()
+            return False
         alerts = history.get("alerts", [])
         names = {"TEMP": "CPU nóng", "RAM": "RAM gần đầy", "DISK": "Ổ đĩa gần đầy", "BATTERY": "Pin yếu"}
         last_sample = history.get("last_sample")
@@ -1266,7 +1367,8 @@ class Dashboard(Gtk.Window):
             self.resource_alerts.set_text(message)
         points = history.get("history", [])
         self.chart_points = points
-        self.chart.queue_draw()
+        if self.chart.get_visible():
+            self.chart.queue_draw()
         def bars(key):
             return "".join("·" if p.get(key) is None else "▁▂▃▄▅▆▇█"[min(7, max(0, int(p[key]*8/100)))] for p in points[-30:])
         self.resource_history.set_text("Lịch sử (mẫu 60 giây):\nCPU " + bars("cpu") + "\nRAM " + bars("ram"))
@@ -1542,7 +1644,7 @@ class Dashboard(Gtk.Window):
     def poll_integrations(self):
         if self.closing:
             return False
-        if not self.hidden_to_tray and self.integration_auto.get_active() and self.metric_stack.get_visible_child_name() == "integrations" and not self.busy:
+        if self.foreground_visible() and self.integration_auto.get_active() and self.metric_stack.get_visible_child_name() == "integrations" and not self.busy:
             self.refresh_integration_metadata()
         return True
 
@@ -1670,7 +1772,7 @@ class Dashboard(Gtk.Window):
     def poll_service(self):
         if self.closing:
             return False
-        if not self.hidden_to_tray and self.metric_stack.get_visible_child_name() == "overview":
+        if self.foreground_visible() and self.metric_stack.get_visible_child_name() == "overview":
             self.refresh_service()
         return True
 
