@@ -194,6 +194,11 @@ pub fn command(args:&[String])->Result<String>{
  let mut db=open()?;
  let args=args.iter().map(String::as_str).collect::<Vec<_>>();
  match args.as_slice(){
+  ["--queue-events"]=>{
+   let mut q=db.prepare("SELECT id,state,updated FROM jobs WHERE state IN ('DONE','FAILED') ORDER BY updated DESC,id LIMIT 100")?;
+   let events=q.query_map([],|r|Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"at":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+   Ok(serde_json::to_string(&events)?)
+  }
   ["--queue"]=>{let rows=jobs(&db,20)?;Ok(if rows.is_empty(){"Hàng đợi trống".into()}else{rows.into_iter().map(|j|format!("{} | {} | {} | ưu tiên {} | {}/{} | due {}\n{}",j.id,j.plan,j.state,j.priority,j.attempts,j.max_attempts,j.due,j.result)).collect::<Vec<_>>().join("\n")})}
   ["--task-add",plan,delay,priority,attempts]=>Ok(format!("Đã đưa vào hàng đợi: {}",enqueue(&mut db,plan,delay.parse()?,priority.parse()?,attempts.parse()?)?)),
   ["--task-cancel",id]=>{cancel(&db,id)?;Ok("Đã hủy; nếu đang đọc chỉ số, kết quả sẽ bị bỏ qua.".into())}

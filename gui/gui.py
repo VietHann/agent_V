@@ -7,6 +7,8 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
+from collections import deque
 from pathlib import Path
 import sys
 
@@ -89,6 +91,12 @@ class Dashboard(Gtk.Window):
         self.buttons = []
         self.model_names = set()
         self.config_ok = True
+        self.closing = False
+        self.event_busy = False
+        self.event_seen = None
+        self.local_log = deque(maxlen=100)
+        self.monitor_timer = None
+        self.connect('destroy', self.shutdown_local)
 
         header = Gtk.HeaderBar()
         header.set_title("Agent V")
@@ -129,12 +137,27 @@ class Dashboard(Gtk.Window):
         overview.pack_start(self.resource_alerts, False, False, 0)
         self.resource_history = Gtk.Label(label="Lịch sử CPU / RAM", xalign=0)
         self.resource_history.set_line_wrap(True)
+        self.chart_points = []
+        self.chart = Gtk.DrawingArea()
+        self.chart.set_size_request(-1, 150)
+        self.chart.connect("draw", self.draw_resources)
+        overview.pack_start(self.chart, False, False, 0)
         overview.pack_start(self.resource_history, False, False, 0)
         self.service = Gtk.Label(label="Chưa kiểm tra service", xalign=0)
         overview.pack_start(self.service, False, False, 0)
         self.button(overview, "Kiểm tra trạng thái service", self.refresh_service)
         self.button(overview, "Bật tự khởi động và chạy", self.start_service)
         self.button(overview, "Dừng và tắt tự khởi động", lambda: self.run([SYSTEMCTL, "--user", "disable", "--now", "agent-v.service"], done=self.refresh_service))
+
+        welcome = self.page(stack, "welcome", "Thiết lập")
+        self.label(welcome, "1. Telegram: nhập token bot riêng và User ID, sau đó lưu.")
+        self.button(welcome, "Mở cấu hình Telegram", lambda: stack.set_visible_child_name("telegram"))
+        self.label(welcome, "2. GPT là tùy chọn. Dừng service trước khi đăng nhập và chọn model.")
+        self.button(welcome, "Mở AI Models", lambda: stack.set_visible_child_name("ai"))
+        self.label(welcome, "3. Quay lại Tổng quan, bật service, rồi kiểm tra /help trong Telegram.")
+        self.button(welcome, "Mở Tổng quan", lambda: stack.set_visible_child_name("overview"))
+        self.label(welcome, "4. Mở Tích hợp để xem ứng dụng đã nhận diện; phát hiện không có nghĩa đã kết nối API.")
+        self.button(welcome, "Mở Tích hợp", lambda: stack.set_visible_child_name("integrations"))
 
         settings = self.page(stack, "telegram", "Telegram")
         self.label(settings, "Cấu hình bot riêng. Token chỉ lưu trên laptop, không hiện trong nhật ký GUI.")
@@ -172,7 +195,14 @@ class Dashboard(Gtk.Window):
         self.detected_cli.set_selectable(True)
         self.detected_cli.set_line_wrap(True)
         integrations.pack_start(self.detected_cli, False, False, 0)
+        self.integration_metadata = Gtk.Label(label="Chưa đọc metadata phiên bản.", xalign=0)
+        self.integration_metadata.set_line_wrap(True)
+        self.integration_metadata.set_selectable(True)
+        integrations.pack_start(self.integration_metadata, False, False, 0)
         self.button(integrations, "Quét lại ứng dụng và CLI", self.scan_integrations)
+        self.button(integrations, "Kiểm tra phiên bản / khả năng tích hợp", self.refresh_integration_metadata)
+        self.app_monitor = Gio.AppInfoMonitor.get()
+        self.app_monitor.connect("changed", self.on_apps_changed)
         self.apps = Gtk.ComboBoxText()
         integrations.pack_start(self.apps, False, False, 0)
         self.local_apps = []
@@ -259,6 +289,28 @@ class Dashboard(Gtk.Window):
         self.button(plugins, "Thêm / sửa alias", lambda: self.run([AGENT, "--plugin-set", self.alias_entry.get_text().strip(), self.alias_tool.get_active_text()], output=self.tool_result))
         self.button(plugins, "Xóa alias", lambda: self.run([AGENT, "--plugin-remove", self.alias_entry.get_text().strip()], output=self.tool_result))
 
+        preferences = self.page(stack, "preferences", "Giao diện & thông báo")
+        self.theme = Gtk.ComboBoxText()
+        for label in ("Theo hệ thống", "Sáng", "Tối"):
+            self.theme.append_text(label)
+        self.theme.set_active(0)
+        self.system_dark = Gtk.Settings.get_default().get_property("gtk-application-prefer-dark-theme")
+        self.theme.connect("changed", self.change_theme)
+        preferences.pack_start(self.theme, False, False, 0)
+        self.notify_enabled = Gtk.CheckButton(label="Thông báo tác vụ hoàn thành / thất bại khi GUI đang mở")
+        self.notify_enabled.set_active(False)
+        preferences.pack_start(self.notify_enabled, False, False, 0)
+        self.button(preferences, "Thử thông báo desktop", lambda: self.notify_local("Agent V", "Thông báo thử nghiệm tại máy."))
+        self.label(preferences, "Thiết lập giao diện và thông báo áp dụng trong phiên GUI này. Không gửi thông báo qua Telegram.")
+
+        logs = self.page(stack, "logs", "Nhật ký")
+        self.log_text = Gtk.Label(label="Chưa có thao tác trong phiên GUI.", xalign=0)
+        self.log_text.set_selectable(True)
+        self.log_text.set_line_wrap(True)
+        logs.pack_start(self.log_text, False, False, 0)
+        self.button(logs, "Làm mới nhật ký thao tác", self.show_log)
+        self.button(logs, "Xóa nhật ký phiên GUI", self.clear_log)
+
         updates = self.page(stack, "updates", "Cập nhật")
         self.update_result = Gtk.Label(label="Kiểm tra bản phát hành chính thức.", xalign=0)
         self.update_result.set_line_wrap(True)
@@ -285,9 +337,141 @@ class Dashboard(Gtk.Window):
             self.owner.set_text(values["TELEGRAM_OWNER_ID"])
             self.gpt_enabled.set_active(values["AGENT_V_GPT"] == "1")
             self.model_entry.set_text(values["AGENT_V_GPT_MODEL"])
+            if not values["TELEGRAM_BOT_TOKEN"] or not values["TELEGRAM_OWNER_ID"]:
+                stack.set_visible_child_name("welcome")
         except (OSError, ValueError):
             self.config_ok = False
             self.notice.set_text("Không đọc được cấu hình an toàn. Kiểm tra quyền file và định dạng tại máy.")
+
+    def shutdown_local(self, *_):
+        self.closing = True
+        if self.monitor_timer is not None:
+            GLib.source_remove(self.monitor_timer)
+        if getattr(self, "app_monitor", None) is not None:
+            self.app_monitor.disconnect_by_func(self.on_apps_changed)
+
+    def change_theme(self, widget):
+        value = widget.get_active()
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", self.system_dark if value == 0 else value == 2)
+
+    def draw_resources(self, widget, cr):
+        w, h = widget.get_allocated_width(), widget.get_allocated_height()
+        if w < 80 or h < 60:
+            return False
+        cr.set_source_rgba(0.5, 0.5, 0.5, 0.20)
+        for fraction in (0, .25, .5, .75, 1):
+            y = 12 + fraction * (h - 35)
+            cr.move_to(8, y)
+            cr.line_to(w-8, y)
+        cr.stroke()
+        for key, rgb in (("cpu", (.26,.54,.90)), ("ram", (.15,.70,.46)), ("gpu", (.82,.53,.16))):
+            cr.set_source_rgb(*rgb)
+            cr.set_line_width(2)
+            last = False
+            points = self.chart_points[-60:]
+            for i, point in enumerate(points):
+                v = point.get(key)
+                if not isinstance(v, (int, float)):
+                    last = False
+                    continue
+                x = 8 + (w-16) * i / max(1, len(points)-1)
+                y = 12 + (h-35) * (1-max(0,min(100,v))/100)
+                if last:
+                    cr.line_to(x,y)
+                else:
+                    cr.move_to(x,y)
+                last = True
+            cr.stroke()
+        cr.set_source_rgb(.26,.54,.90)
+        cr.move_to(8,h-5)
+        cr.show_text("CPU")
+        cr.set_source_rgb(.15,.70,.46)
+        cr.move_to(55,h-5)
+        cr.show_text("RAM")
+        cr.set_source_rgb(.82,.53,.16)
+        cr.move_to(105,h-5)
+        cr.show_text("GPU")
+        return False
+
+    def notify_local(self, title, message):
+        # Local desktop D-Bus only. No task result, user input or secrets.
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            args = GLib.Variant("(susssasa{sv}i)", ("Agent V", 0, "agent-v", title, message, [], {}, 5000))
+            bus.call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify", args, GLib.VariantType.new("(u)"), Gio.DBusCallFlags.NONE, 3000, None, self.notification_done, None)
+        except GLib.Error:
+            self.notice.set_text("Desktop không hỗ trợ thông báo.")
+    
+    def notification_done(self, bus, result, _data):
+        try:
+            bus.call_finish(result)
+        except GLib.Error:
+            if not self.closing:
+                self.notice.set_text("Không gửi được thông báo desktop.")
+
+    def poll_task_events(self):
+        if self.closing:
+            return False
+        if self.event_busy or not self.notify_enabled.get_active():
+            self.event_seen = None
+            return True
+        self.event_busy = True
+        def worker():
+            try:
+                events = json.loads(subprocess.check_output([AGENT, "--queue-events"], text=True, timeout=5, stderr=subprocess.DEVNULL))
+                GLib.idle_add(self.receive_events, events)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                GLib.idle_add(self.receive_events, None)
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def receive_events(self, events):
+        self.event_busy = False
+        if self.closing or not self.notify_enabled.get_active() or events is None:
+            return False
+        current = {(e["id"], e["state"], e["at"]) for e in events}
+        if self.event_seen is not None:
+            new = current-self.event_seen
+            for state, label in (("DONE", "hoàn thành"), ("FAILED", "thất bại")):
+                count = sum(1 for _, status, _ in new if status == state)
+                if count:
+                    self.notify_local("Agent V — Tác vụ", f"{count} tác vụ {label}. Xem trang Tác vụ.")
+        self.event_seen = current
+        return False
+
+    def show_log(self):
+        self.log_text.set_text("\n".join(self.local_log) or "Chưa có thao tác trong phiên GUI.")
+
+    def clear_log(self):
+        self.local_log.clear()
+        self.show_log()
+
+    def on_apps_changed(self, *_):
+        if not self.closing:
+            self.discover_apps()
+            self.refresh_integration_metadata()
+
+    def refresh_integration_metadata(self):
+        if self.closing:
+            return
+        def worker():
+            try:
+                rows = json.loads(subprocess.check_output([AGENT, "--integration-info"], text=True, timeout=5, stderr=subprocess.DEVNULL))
+                lines = []
+                for row in rows:
+                    if row["detected"]:
+                        lines.append(row["label"] + " | " + (row["version"] or "chưa xác định version") + " | mới nhận diện, chưa kết nối")
+                    else:
+                        lines.append(row["label"] + " | chưa phát hiện")
+                GLib.idle_add(self.show_integration_metadata, "\n".join(lines))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                GLib.idle_add(self.show_integration_metadata, "Không đọc được metadata ứng dụng.")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_integration_metadata(self, text):
+        if not self.closing:
+            self.integration_metadata.set_text(text)
+        return False
 
     def refresh_metrics(self):
         if self.metric_busy or not self.live.get_active() or self.metric_stack.get_visible_child_name() != "overview":
@@ -305,6 +489,8 @@ class Dashboard(Gtk.Window):
 
     def show_metrics(self, sample, history):
         self.metric_busy = False
+        if self.closing:
+            return False
         if sample is None:
             self.live_metrics.set_text("Không đọc được mẫu realtime.")
             return False
@@ -320,6 +506,8 @@ class Dashboard(Gtk.Window):
         names = {"TEMP": "CPU nóng", "RAM": "RAM gần đầy", "DISK": "Ổ đĩa gần đầy", "BATTERY": "Pin yếu"}
         self.resource_alerts.set_text("Cảnh báo service: " + (", ".join(names.get(a["kind"], a["kind"]) for a in alerts) if alerts else "Không có cảnh báo đang ghi nhận"))
         points = history.get("history", [])
+        self.chart_points = points
+        self.chart.queue_draw()
         def bars(key):
             return "".join("·" if p.get(key) is None else "▁▂▃▄▅▆▇█"[min(7, max(0, int(p[key]*8/100)))] for p in points[-30:])
         self.resource_history.set_text("Lịch sử (mẫu 60 giây):\nCPU " + bars("cpu") + "\nRAM " + bars("ram"))
@@ -338,6 +526,7 @@ class Dashboard(Gtk.Window):
 
     def scan_integrations(self):
         self.discover_apps()
+        self.refresh_integration_metadata()
         self.run([AGENT, "--integrations"], output=self.detected_cli)
 
     def discover_apps(self):
@@ -485,7 +674,11 @@ class Dashboard(Gtk.Window):
             GLib.idle_add(self.finish, False, "Không chạy được tác vụ hoặc đã hết thời gian.", output, None, None)
 
     def finish(self, ok, text, output, done, command):
+        if self.closing:
+            return False
         self.set_busy(False)
+        self.local_log.append(time.strftime("%H:%M:%S") + (" | OK | Thao tác cục bộ" if ok else " | ERROR | Thao tác cục bộ thất bại"))
+        self.show_log()
         if command == "--gpt-models" and ok:
             selected = self.model_entry.get_text()
             self.model.remove_all()
@@ -508,5 +701,6 @@ if __name__ == "__main__":
     if "--smoke-test" in sys.argv:
         GLib.timeout_add(300, lambda: (Gtk.main_quit(), False)[1])
     else:
+        window.monitor_timer = GLib.timeout_add_seconds(10, window.poll_task_events)
         GLib.idle_add(lambda: (window.scan_integrations(), False)[1])
     Gtk.main()

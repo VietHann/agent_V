@@ -42,6 +42,41 @@ fn find(dirs:&[PathBuf],name:&str)->Vec<PathBuf>{
     }).take(4).collect()
 }
 
+fn safe_version(value:&str)->Option<String>{
+    if value.is_empty() || value.len()>64 || !value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'+'|b'~'|b':'|b'_')) {return None;}
+    if !value.bytes().any(|b|b.is_ascii_digit()){return None;} Some(value.to_owned())
+}
+fn package_version(path:&Path,program:&str)->Option<String>{
+    let canonical=fs::canonicalize(path).ok()?;
+    let names:&[&str]=match program{
+        "codex"=>&["@openai/codex"],"gemini"=>&["@google/gemini-cli"],
+        "claude"=>&["@anthropic-ai/claude-code"],"agy"=>&["agy","@google/agy"],_=>&[],
+    };
+    for dir in canonical.ancestors().skip(1).take(6){
+        let meta=dir.join("package.json");
+        let Ok(m)=fs::metadata(&meta) else{continue;};
+        if !m.is_file()||m.len()>131072{continue;}
+        let Ok(data)=fs::read_to_string(meta) else{continue;};
+        let Ok(v)=serde_json::from_str::<serde_json::Value>(&data) else{continue;};
+        if v.get("name").and_then(|v|v.as_str()).is_some_and(|n|names.contains(&n)){
+            return v.get("version").and_then(|v|v.as_str()).and_then(safe_version);
+        }
+    }
+    None
+}
+#[derive(serde::Serialize)]
+struct Integration{ label:&'static str, program:&'static str, detected:bool, version:Option<String>, capability:&'static str }
+pub fn metadata()->String{
+    let home=std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let path=std::env::var_os("PATH");
+    let dirs=collect_dirs(&home,path.as_deref());
+    let rows=PROGRAMS.iter().map(|&(label,program)|{
+        let files=find(&dirs,program);
+        let version=files.first().and_then(|p|package_version(p,program));
+        Integration{label,program,detected:!files.is_empty(),version,capability:if files.is_empty(){"NOT_FOUND"}else{"DISCOVERY_ONLY"}}
+    }).collect::<Vec<_>>();
+    serde_json::to_string(&rows).unwrap_or_else(|_|"[]".into())
+}
 pub fn report()->String{
     let home=std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let path=std::env::var_os("PATH");
@@ -64,6 +99,19 @@ pub fn report()->String{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn npm_version_without_executing(){
+        let home=std::env::temp_dir().join(format!("agent-v-version-{}",uuid::Uuid::new_v4()));
+        let package=home.join("node_modules/@openai/codex");
+        fs::create_dir_all(package.join("bin")).unwrap();
+        let path=package.join("bin/codex.js");
+        fs::write(&path,b"never execute").unwrap();
+        fs::write(package.join("package.json"),br#"{"name":"@openai/codex","version":"0.173.0"}"#).unwrap();
+        assert_eq!(package_version(&path,"codex").as_deref(),Some("0.173.0"));
+        assert!(package_version(&path,"claude").is_none());
+        assert!(safe_version("1.2\nsecret").is_none());
+        fs::remove_dir_all(home).unwrap();
+    }
     #[test]
     fn finds_nvm_without_path_and_checks_permissions(){
         let home=std::env::temp_dir().join(format!("agent-v-discovery-{}",uuid::Uuid::new_v4()));

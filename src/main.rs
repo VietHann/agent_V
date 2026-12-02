@@ -91,7 +91,7 @@ async fn run(bot: Bot, owner: i64) {
 async fn main() -> std::process::ExitCode {
     let args:Vec<String>=std::env::args().skip(1).collect();
     let arg = args.first().cloned();
-    if matches!(arg.as_deref(),Some("--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
+    if matches!(arg.as_deref(),Some("--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
         return match store::command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Lệnh dữ liệu/tác vụ thất bại. Kiểm tra tham số, quyền file và docs/REQUIREMENTS.md.");std::process::ExitCode::FAILURE}};
     }
     if matches!(arg.as_deref(),Some("--plugin-set"|"--plugin-remove")){
@@ -118,6 +118,9 @@ async fn main() -> std::process::ExitCode {
             eprintln!("Không mở được GUI. Hãy cài gói Debian Agent V.");
             std::process::ExitCode::FAILURE
         };
+    }
+    if arg.as_deref()==Some("--integration-info"){
+        println!("{}",discovery::metadata());return std::process::ExitCode::SUCCESS;
     }
     if arg.as_deref()==Some("--integrations"){
         println!("{}",discovery::report());return std::process::ExitCode::SUCCESS;
