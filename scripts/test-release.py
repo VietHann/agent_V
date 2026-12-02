@@ -15,6 +15,14 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 module.semver(invalid)
 
+    def test_candidate_order(self):
+        self.assertLess(module.release_version("1.1.0-rc.1"), module.release_version("1.1.0-rc.2"))
+        self.assertLess(module.release_version("1.1.0-rc.2"), module.release_version("1.1.0"))
+        self.assertLess(module.release_version("1.0.1"), module.release_version("1.1.0-rc.2"))
+        for invalid in ("1.1.0-rc.0", "1.1.0-rc.01", "1.1.0-beta"):
+            with self.assertRaises(SystemExit):
+                module.release_version(invalid)
+
     def test_release_documents(self):
         old = Path.cwd()
         with tempfile.TemporaryDirectory() as directory:

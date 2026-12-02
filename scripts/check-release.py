@@ -10,8 +10,14 @@ def semver(value):
         raise SystemExit("Invalid numeric release version")
     return tuple(map(int, value.split(".")))
 
+def release_version(value):
+    match = re.fullmatch(r"((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.([1-9][0-9]*))?", value)
+    if not match:
+        raise SystemExit("Invalid release version")
+    return (*semver(match[1]), match[2] is None, int(match[2] or 0))
+
 def validate(version):
-    semver(version)
+    release_version(version)
     actual = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
     if version != actual:
         raise SystemExit("Requested version does not match Cargo.toml")
@@ -39,7 +45,7 @@ if __name__ == "__main__":
             tag = release.get("tag_name", "")
             if tag == "v" + version:
                 raise SystemExit("Release already exists (including drafts)")
-            if not release.get("draft") and not release.get("prerelease") and re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-                if semver(tag[1:]) >= semver(version):
+            if not release.get("draft") and re.fullmatch(r"v\d+\.\d+\.\d+(?:-rc\.\d+)?", tag):
+                if release_version(tag[1:]) >= release_version(version):
                     raise SystemExit("Release version must increase")
     print("Release metadata validated")

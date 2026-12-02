@@ -16,7 +16,7 @@
 5. Maintainer mở Actions → Agent V CI and Release → Run workflow trên main, bật publish và reviewed, nhập version chính xác. Workflow kiểm tra version tăng, changelog, notes và kiểm thử lại, build, package, checksum.
 6. Release được tạo ở trạng thái draft với đủ 3 asset, sau đó công bố. Không ghi đè tag/release đã tồn tại. Nếu thất bại, kiểm tra draft trước khi thử lại; không tự động xóa hoặc thay asset đã phát hành.
 
-Thông báo cập nhật chỉ dựa vào GitHub Releases chính thức (không draft/prerelease); GUI/CLI kiểm tra khi người dùng yêu cầu. Không báo commit, CI artifact hoặc version chưa được công bố. Không tự cài khi chưa có xác nhận. GitHub gửi thông báo cho người theo dõi release theo thiết lập của họ.
+Bản RC phải được maintainer duyệt riêng, có tag x.y.z-rc.N và ghi rõ giới hạn nghiệm thu; workflow thủ công công bố dưới dạng prerelease, không thay đổi kênh chính thức. Gói Debian dùng x.y.z~rc.N; tên asset dùng x.y.z.rc.N. Bản chính thức chỉ kiểm tra release chính thức; bản RC đã cài có thể kiểm tra cả RC mới hơn và bản chính thức. GUI/CLI chỉ kiểm tra khi người dùng yêu cầu. Không báo commit, CI artifact hoặc version chưa được công bố. Không tự cài khi chưa có xác nhận. GitHub gửi thông báo cho người theo dõi release theo thiết lập của họ.
 
 ## About / thông tin sản phẩm
 

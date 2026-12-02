@@ -4,6 +4,8 @@ Thay đổi đang phát triển nằm trong Unreleased; không phải thông bá
 
 ## [Unreleased]
 
+## [1.1.0-rc.2] - 2026-12-02
+
 ### Telegram và thiết lập
 - Một nút kết nối lưu cấu hình và khởi động lại service kể cả khi đang dừng.
 - Kiểm tra getMe, webhook và gửi tin thử theo yêu cầu, không hiển thị token hoặc lỗi API thô.

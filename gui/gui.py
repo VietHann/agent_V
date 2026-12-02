@@ -832,12 +832,12 @@ class Dashboard(Gtk.Window):
         self.button(logs, "Xuất chẩn đoán đã lọc tại máy", lambda: self.read_service_log(False, True))
 
         updates = self.page(stack, "updates", "Cập nhật")
-        self.update_result = Gtk.Label(label="Kiểm tra bản phát hành chính thức.", xalign=0)
+        self.update_result = Gtk.Label(label="Kiểm tra bản cập nhật theo kênh đang cài (chính thức hoặc RC).", xalign=0)
         self.update_result.set_line_wrap(True)
         updates.pack_start(self.update_result, False, False, 0)
         self.button(updates, "Kiểm tra phiên bản", lambda: self.run([AGENT, "--version"], output=self.update_result))
         self.button(updates, "Kiểm tra cập nhật", lambda: self.run([AGENT, "--check-update"], output=self.update_result))
-        self.label(updates, "Cài bản phát hành chính thức trong Terminal; xác nhận tải và apt tại máy, không tự nâng quyền.")
+        self.label(updates, "Cài bản cập nhật trong Terminal; xác nhận tải và apt tại máy, không tự nâng quyền.")
         self.button(updates, "Mở trình cập nhật trong Terminal", self.open_update_terminal)
         self.button(updates, "Mở trang Releases", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/releases"]))
 
@@ -2101,7 +2101,7 @@ class Dashboard(Gtk.Window):
 
     def execute(self, args, output, done, env, command):
         try:
-            result = subprocess.run(args, capture_output=True, text=True, timeout=240 if command == "--gpt-login" else 90, env=env)
+            result = subprocess.run(args, capture_output=True, text=True, timeout=240 if command == "--gpt-login" else 150 if command in ("--telegram-check", "--telegram-test") else 90, env=env)
             text = result.stdout.strip()
             # Do not show raw stderr: external programs may contain sensitive metadata.
             if result.returncode != 0 and command not in ("--telegram-check", "--telegram-test"):

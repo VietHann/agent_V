@@ -192,6 +192,17 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
           tag="v$RELEASE_VERSION"
           (cd dist && sha256sum -c SHA256SUMS)
-          test "$(dpkg-deb -f "dist/agent-v_${RELEASE_VERSION}_amd64.deb" Version)" = "$RELEASE_VERSION"
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Agent V $RELEASE_VERSION" --notes-file "releases/$RELEASE_VERSION.md" --draft "dist/agent-v_${RELEASE_VERSION}_amd64.deb" dist/agent-v-linux-x86_64.tar.gz dist/SHA256SUMS
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          asset_version="$(printf '%s' "$RELEASE_VERSION" | sed 's/-rc\./.rc./')"
+          deb_version="$(printf '%s' "$RELEASE_VERSION" | sed 's/-rc\./~rc./')"
+          package="dist/agent-v_${asset_version}_amd64.deb"
+          test "$(dpkg-deb -f "$package" Version)" = "$deb_version"
+          case "$RELEASE_VERSION" in
+            *-rc.*) channel="--prerelease" ;;
+            *) channel="" ;;
+          esac
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Agent V $RELEASE_VERSION" --notes-file "releases/$RELEASE_VERSION.md" --draft $channel "$package" dist/agent-v-linux-x86_64.tar.gz dist/SHA256SUMS
+          if test -n "$channel"; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          fi
