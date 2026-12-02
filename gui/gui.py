@@ -251,7 +251,7 @@ class Dashboard(Gtk.Window):
         self.button(tasks, "Dừng lịch theo ID ở trên", lambda: self.run([AGENT, "--schedule-remove", self.task_id.get_text().strip()], output=self.task_result))
 
         data = self.page(stack, "data", "Dữ liệu & quyền")
-        self.data_result = Gtk.Label(label="SQLite cục bộ; chỉ lưu lịch sử metadata công cụ, không lưu prompt.", xalign=0)
+        self.data_result = Gtk.Label(label="SQLite cục bộ; mặc định chỉ lưu metadata. Hội thoại nguyên văn là tùy chọn riêng.", xalign=0)
         self.data_result.set_selectable(True)
         self.data_result.set_line_wrap(True)
         data.pack_start(self.data_result, False, False, 0)
@@ -270,6 +270,22 @@ class Dashboard(Gtk.Window):
         data.pack_start(self.policy_tool, False, False, 0)
         self.button(data, "Cho phép tool đã chọn", lambda: self.run([AGENT, "--policy-set", self.policy_tool.get_active_text(), "on"], output=self.data_result))
         self.button(data, "Tắt tool đã chọn", lambda: self.run([AGENT, "--policy-set", self.policy_tool.get_active_text(), "off"], output=self.data_result))
+
+        conversation = self.page(stack, "conversation", "Hội thoại")
+        self.label(conversation, "Mặc định không lưu nguyên văn. Nếu bật, chỉ lưu yêu cầu giám sát được chấp nhận và phản hồi đã gửi tại laptop; tối đa 500 bản ghi, theo retention. Bản backup SQLite có thể chứa nội dung. Không tự gửi lịch sử lên GPT.")
+        self.conversation_text = Gtk.Label(label="Chưa đọc hội thoại.", xalign=0)
+        self.conversation_text.set_selectable(True)
+        self.conversation_text.set_line_wrap(True)
+        conversation.pack_start(self.conversation_text, False, False, 0)
+        self.search_conversation = Gtk.Entry(placeholder_text="Tìm theo câu hỏi hoặc tên công cụ")
+        conversation.pack_start(self.search_conversation, False, False, 0)
+        self.button(conversation, "Xem hội thoại gần nhất", lambda: self.read_conversation(False))
+        self.button(conversation, "Tìm hội thoại", lambda: self.read_conversation(True))
+        self.button(conversation, "Bật lưu nguyên văn (cục bộ)", self.enable_transcript)
+        self.button(conversation, "Tắt lưu nguyên văn", lambda: self.run([AGENT, "--transcript", "off"], output=self.conversation_text))
+        self.button(conversation, "Xóa hội thoại", self.clear_conversation)
+        self.button(conversation, "Phản hồi chi tiết", lambda: self.run([AGENT, "--response-style", "detailed"], output=self.conversation_text))
+        self.button(conversation, "Phản hồi ngắn gọn", lambda: self.run([AGENT, "--response-style", "compact"], output=self.conversation_text))
 
         plugins = self.page(stack, "plugins", "Plugins")
         self.tool_result = Gtk.Label(label="Tool registry chỉ đọc", xalign=0)
@@ -513,8 +529,41 @@ class Dashboard(Gtk.Window):
         self.resource_history.set_text("Lịch sử (mẫu 60 giây):\nCPU " + bars("cpu") + "\nRAM " + bars("ram"))
         return False
 
+    def enable_transcript(self):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Bật lưu nội dung giám sát đã gửi và nhận tại máy? Tránh gửi thông tin bí mật. Backup SQLite có thể chứa nội dung.")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self.run([AGENT, "--transcript", "on"], output=self.conversation_text)
+
+    def clear_conversation(self):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Xóa hội thoại đã lưu? Bản sao lưu cũ không bị xóa.")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self.run([AGENT, "--conversation-clear"], output=self.conversation_text)
+
+    def read_conversation(self, search):
+        if self.busy:
+            return
+        self.set_busy(True)
+        query = self.search_conversation.get_text().strip()
+        args = [AGENT, "--conversation-search", query] if search else [AGENT, "--conversation"]
+        def worker():
+            try:
+                rows = json.loads(subprocess.check_output(args, text=True, timeout=8, stderr=subprocess.DEVNULL))
+                lines = []
+                for row in rows:
+                    stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["at"]))
+                    lines.append(stamp + " | " + row["plan"] + "\nBạn: " + row["request"] + "\nAgent V: " + row["reply"])
+                text = "\n\n".join(lines) or "Chưa có hội thoại khớp."
+                GLib.idle_add(self.finish, True, text, self.conversation_text, None, None)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                GLib.idle_add(self.finish, False, "Không đọc được hội thoại.", self.conversation_text, None, None)
+        threading.Thread(target=worker, daemon=True).start()
+
     def clear_memory(self):
-        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Xóa lịch sử metadata công cụ? Bản sao lưu cũ không bị xóa.")
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Xóa lịch sử metadata và hội thoại? Bản sao lưu cũ không bị xóa.")
         response = dialog.run()
         dialog.destroy()
         if response == Gtk.ResponseType.YES:

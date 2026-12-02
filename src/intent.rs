@@ -9,17 +9,40 @@ pub fn parse(text: &str) -> Intent {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let normalized = normalized.trim_end_matches(['?', '.', '!']);
     match normalized {
-        "/start" | "/help" | "trợ giúp" => Intent::Help,
-        "/status" | "/system" | "kiểm tra máy" | "kiểm tra laptop" | "trạng thái máy" => Intent::Status,
-        "/ram" | "kiểm tra ram" | "ram còn bao nhiêu" => Intent::Memory,
-        "/cpu" | "kiểm tra cpu" => Intent::Cpu,
-        "/battery" | "máy còn bao nhiêu pin" | "kiểm tra pin" => Intent::Battery,
-        "/uptime" | "máy chạy bao lâu rồi" => Intent::Uptime,
-        "/temp" | "kiểm tra nhiệt độ" | "máy có nóng không" | "nhiệt độ cpu" => Intent::Temperature,
-        "/load" | "tải hệ thống" => Intent::Load,
-        "/swap" | "kiểm tra swap" | "bộ nhớ swap" => Intent::Swap,
+        "/start" | "/help" | "trợ giúp" | "help" => Intent::Help,
+        "/status" | "/system" | "kiểm tra máy" | "kiểm tra laptop" | "trạng thái máy" | "system status" | "check laptop" => Intent::Status,
+        "/ram" | "kiểm tra ram" | "ram còn bao nhiêu" | "check memory" | "check ram" | "ram usage" => Intent::Memory,
+        "/cpu" | "kiểm tra cpu" | "check cpu" | "cpu usage" => Intent::Cpu,
+        "/battery" | "máy còn bao nhiêu pin" | "kiểm tra pin" | "check battery" | "battery level" => Intent::Battery,
+        "/uptime" | "máy chạy bao lâu rồi" | "check uptime" | "uptime" => Intent::Uptime,
+        "/temp" | "kiểm tra nhiệt độ" | "máy có nóng không" | "nhiệt độ cpu" | "cpu temperature" | "check temperature" => Intent::Temperature,
+        "/load" | "tải hệ thống" | "system load" | "check load" => Intent::Load,
+        "/swap" | "kiểm tra swap" | "bộ nhớ swap" | "check swap" | "swap usage" => Intent::Swap,
         _ => Intent::Unknown,
     }
+}
+
+// Only accept explicitly bounded monitoring requests; no substring matching.
+pub fn local_plan(text:&str)->Vec<Intent>{
+    let direct=parse(text);
+    if direct!=Intent::Unknown{return vec![direct];}
+    let normalized=text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let normalized=normalized.trim_end_matches(['?','.','!']);
+    let Some(rest)=["kiểm tra ","xem ","check ","show "].iter().find_map(|prefix|normalized.strip_prefix(prefix)) else{return Vec::new();};
+    let rest=rest.replace(" và ",",").replace(" and ",",");
+    let mut items=Vec::new();
+    for part in rest.split(','){
+        let item=match part.trim(){
+            "cpu"=>Intent::Cpu,"ram"|"memory"=>Intent::Memory,
+            "pin"|"battery"=>Intent::Battery,"swap"=>Intent::Swap,
+            "nhiệt độ"|"nhiệt độ cpu"|"temperature"=>Intent::Temperature,
+            "uptime"|"thời gian hoạt động"=>Intent::Uptime,
+            "load"|"tải hệ thống"=>Intent::Load,_=>return Vec::new(),
+        };
+        if items.contains(&item)||items.len()>=3{return Vec::new();}
+        items.push(item);
+    }
+    items
 }
 
 #[cfg(test)]
@@ -33,6 +56,12 @@ mod tests {
         assert_eq!(parse("máy có nóng không?"), Intent::Temperature);
         assert_eq!(parse("/load"), Intent::Load);
         assert_eq!(parse("/swap"), Intent::Swap);
+    }
+    #[test]
+    fn bilingual_multi_requests(){
+        assert_eq!(local_plan("kiểm tra CPU và RAM"),vec![Intent::Cpu,Intent::Memory]);
+        assert_eq!(local_plan("show battery, temperature and uptime"),vec![Intent::Battery,Intent::Temperature,Intent::Uptime]);
+        for s in ["đừng kiểm tra cpu","check cpu and run shell","check cpu,cpu","check cpu,ram,swap,battery","xem cpu; id"]{assert!(local_plan(s).is_empty());}
     }
     #[test]
     fn unknown_never_becomes_action() {

@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY, plan TEXT NOT NULL, in
 CREATE TABLE IF NOT EXISTS policy(tool TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, plan TEXT NOT NULL, delivered INTEGER NOT NULL);
-INSERT OR IGNORE INTO settings VALUES('retention_days',30),('memory_enabled',1);
+CREATE TABLE IF NOT EXISTS conversation(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, request TEXT NOT NULL, reply TEXT NOT NULL, plan TEXT NOT NULL);
+INSERT OR IGNORE INTO settings VALUES('retention_days',30),('memory_enabled',1),('transcript_enabled',0),('detailed_response',0);
 "#;
 fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64}
 fn private_dir()->Result<PathBuf>{
@@ -59,6 +60,8 @@ fn prune(db:&Connection)->Result<()>{
  let cutoff=now()-setting(db,"retention_days")?.clamp(1,365)*86400;
  db.execute("DELETE FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') AND updated<?1",[cutoff])?;
  db.execute("DELETE FROM observations WHERE at<?1",[cutoff])?;
+ db.execute("DELETE FROM conversation WHERE at<?1",[cutoff])?;
+ db.execute("DELETE FROM conversation WHERE id IN (SELECT id FROM conversation ORDER BY id DESC LIMIT -1 OFFSET 500)",[])?;
  db.execute("DELETE FROM observations WHERE id IN (SELECT id FROM observations ORDER BY id DESC LIMIT -1 OFFSET 2000)",[])?;
  db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') ORDER BY updated DESC LIMIT -1 OFFSET 2000)",[])?;
  Ok(())
@@ -172,6 +175,35 @@ pub async fn worker(){
   tokio::time::sleep(Duration::from_secs(3)).await;
  }
 }
+pub fn detailed_response()->bool{open().and_then(|db|setting(&db,"detailed_response")).unwrap_or(0)==1}
+pub fn recall_enabled()->bool{open().and_then(|db|setting(&db,"memory_enabled")).unwrap_or(0)==1}
+pub fn persistent_recall(text:&str)->Option<Vec<Intent>>{
+ let text=text.trim().trim_end_matches(['?','.','!']).to_lowercase();
+ if !matches!(text.as_str(),"kiểm tra lại"|"xem lại chỉ số"|"cập nhật lại chỉ số"|"check again"|"refresh metrics"){return None;}
+ let db=open().ok()?;
+ if setting(&db,"memory_enabled").ok()?!=1{return None;}
+ let plan:String=db.query_row("SELECT plan FROM observations WHERE delivered=1 AND at>=?1 ORDER BY id DESC LIMIT 1",[now()-86400],|r|r.get(0)).ok()?;
+ let plan=engine::plan(&plan);if plan.is_empty(){None}else{Some(plan)}
+}
+// Only explicit opt-in accepted monitoring requests are stored. Never sent to GPT.
+pub fn transcript(request:&str,reply:&str,items:&[Intent]){
+ if items.is_empty()||items.contains(&Intent::Help){return;}
+ let outcome=(||->Result<()>{
+  let db=open()?;
+  if setting(&db,"transcript_enabled")?!=1{return Ok(());}
+  let request=request.chars().take(2048).collect::<String>();
+  let reply=reply.chars().take(3000).collect::<String>();
+  db.execute("INSERT INTO conversation(at,request,reply,plan) VALUES(?1,?2,?3,?4)",params![now(),request,reply,encode(items)])?;
+  prune(&db)
+ })();
+ if outcome.is_err(){eprintln!("Không lưu được hội thoại cục bộ.");}
+}
+fn conversation(db:&Connection,query:&str)->Result<String>{
+ if query.chars().count()>128{return Err("Tìm kiếm quá dài".into());}
+ let mut q=db.prepare("SELECT at,request,reply,plan FROM conversation WHERE ?1='' OR instr(lower(request),lower(?1))>0 OR instr(lower(plan),lower(?1))>0 ORDER BY id DESC LIMIT 20")?;
+ let rows=q.query_map([query],|r|Ok(serde_json::json!({"at":r.get::<_,i64>(0)?,"request":r.get::<_,String>(1)?,"reply":r.get::<_,String>(2)?,"plan":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+ Ok(serde_json::to_string(&rows)?)
+}
 fn history(db:&Connection)->Result<String>{
  let mut q=db.prepare("SELECT plan,count(*),sum(delivered) FROM observations GROUP BY plan ORDER BY count(*) DESC,plan LIMIT 20")?;
  let rows=q.query_map([],|r|Ok(format!("{} | {} yêu cầu | {} đã gửi",r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?;
@@ -215,8 +247,13 @@ pub fn command(args:&[String])->Result<String>{
    db.execute("INSERT INTO policy(tool,enabled) VALUES(?1,?2) ON CONFLICT(tool) DO UPDATE SET enabled=excluded.enabled",params![tool,(*state=="on") as i64])?;Ok("Đã cập nhật quyền công cụ".into())
   }
   ["--history"]=>history(&db),
+  ["--conversation"]=>conversation(&db,""),
+  ["--conversation-search",query]=>conversation(&db,query),
+  ["--transcript",mode] if matches!(*mode,"on"|"off")=>{db.execute("UPDATE settings SET value=?1 WHERE key='transcript_enabled'",[(*mode=="on") as i64])?;Ok("Đã cập nhật lưu hội thoại cục bộ".into())}
+  ["--response-style",mode] if matches!(*mode,"compact"|"detailed")=>{db.execute("UPDATE settings SET value=?1 WHERE key='detailed_response'",[(*mode=="detailed") as i64])?;Ok("Đã lưu kiểu phản hồi".into())}
+  ["--conversation-clear"]=>{db.execute("DELETE FROM conversation",[])?;Ok("Đã xóa hội thoại cục bộ; backup cũ không đổi".into())}
   ["--memory",mode] if matches!(*mode,"on"|"off")=>{db.execute("UPDATE settings SET value=?1 WHERE key='memory_enabled'",[(*mode=="on") as i64])?;Ok("Đã cập nhật lưu lịch sử metadata".into())}
-  ["--memory-clear"]=>{db.execute("DELETE FROM observations",[])?;Ok("Đã xóa lịch sử metadata".into())}
+  ["--memory-clear"]=>{let tx=db.transaction()?;tx.execute("DELETE FROM observations",[])?;tx.execute("DELETE FROM conversation",[])?;tx.commit()?;Ok("Đã xóa lịch sử metadata và hội thoại".into())}
   ["--data-prune",days]=>{let days:i64=days.parse()?;if !(1..=365).contains(&days){return Err("Retention 1–365 ngày".into());}db.execute("UPDATE settings SET value=?1 WHERE key='retention_days'",[days])?;prune(&db)?;Ok("Đã cập nhật retention và dọn dữ liệu hết hạn".into())}
   ["--data-export"]=>Ok(format!("Đã xuất dữ liệu cục bộ: {}",export(&db,false)?.display())),
   ["--data-backup"]=>Ok(format!("Đã sao lưu SQLite cục bộ: {}",export(&db,true)?.display())),
@@ -248,6 +285,14 @@ mod tests{
   c.execute("INSERT INTO policy VALUES('CPU',0)",[]).unwrap();
   tick_schedules(&mut c,now()+7200).unwrap();assert_eq!(jobs(&c,20).unwrap().len(),1);
   c.execute("DELETE FROM schedules WHERE id=?1",[id]).unwrap();assert!(schedules(&c).unwrap().is_empty());
+ }
+ #[test]fn transcript_defaults_search_and_prune(){
+  let c=db();assert_eq!(setting(&c,"transcript_enabled").unwrap(),0);assert_eq!(setting(&c,"detailed_response").unwrap(),0);
+  c.execute("INSERT INTO conversation(at,request,reply,plan) VALUES(?1,'check ram','RAM: 40%','RAM')",[now()]).unwrap();
+  assert!(conversation(&c,"RAM").unwrap().contains("check ram"));
+  assert_eq!(conversation(&c,"CPU").unwrap(),"[]");
+  c.execute("UPDATE conversation SET at=0",[]).unwrap();prune(&c).unwrap();
+  assert_eq!(conversation(&c,"").unwrap(),"[]");
  }
  #[test]fn delayed_jobs_not_claimed(){
   let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());

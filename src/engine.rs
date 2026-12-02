@@ -38,13 +38,54 @@ async fn execute_one(i: Intent) -> String {
         Intent::Swap=>health::swap(),Intent::Unknown=>"Yêu cầu không được hỗ trợ.".into(),
     }
 }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Quality{Available,Partial,Unavailable}
+fn quality(text:&str)->Quality{
+    let mut good=0;let mut bad=0;
+    for line in text.lines().filter(|l|!l.trim().is_empty()&&!l.starts_with("Laptop —")){
+        if line.contains("không khả dụng")||line.contains("không phát hiện")||line.contains("không được hỗ trợ"){bad+=1;}else{good+=1;}
+    }
+    match (good,bad){(0,_)=>Quality::Unavailable,(_,0)=>Quality::Available,_=>Quality::Partial}
+}
+pub struct ToolResult{pub tool:Intent,pub text:String,pub quality:Quality,pub retried:bool}
+pub async fn collect(items:&[Intent])->Vec<ToolResult>{
+    if items.is_empty()||items.len()>3||items.contains(&Intent::Unknown){return Vec::new();}
+    let mut out=Vec::new();
+    for &tool in items{
+        let mut text=execute_one(tool).await;
+        let mut state=quality(&text);
+        let mut retried=false;
+        if state==Quality::Unavailable && tool!=Intent::Help{
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let next=execute_one(tool).await;
+            state=quality(&next);text=next;retried=true;
+        }
+        out.push(ToolResult{tool,text,quality:state,retried});
+    }
+    out
+}
+pub fn format_results(results:&[ToolResult],detailed:bool)->String{
+    if results.is_empty(){return "Yêu cầu không được hỗ trợ.".into();}
+    if results.len()==1 && results[0].tool==Intent::Help{return results[0].text.clone();}
+    let mut lines=Vec::new();
+    if detailed || results.len()>1 {
+        let good=results.iter().filter(|r|r.quality==Quality::Available).count();
+        let partial=results.iter().filter(|r|r.quality==Quality::Partial).count();
+        lines.push(format!("Kết quả: {good}/{} đầy đủ, {partial} một phần",results.len()));
+    }
+    for r in results{
+        if detailed{
+            lines.push(format!("[{} | {}{}]",name(r.tool),match r.quality{Quality::Available=>"OK",Quality::Partial=>"PARTIAL",Quality::Unavailable=>"N/A"},if r.retried{" | đã thử lại"}else{""}));
+        }
+        lines.push(r.text.clone());
+    }
+    lines.join("\n")
+}
 pub async fn execute(items: &[Intent]) -> String {
     if items.is_empty() || items.len()>3 || items.contains(&Intent::Unknown) {
         return "Chưa hỗ trợ yêu cầu này. Dùng /help.".into();
     }
-    let mut out=Vec::new();
-    for i in items { out.push(execute_one(*i).await); }
-    out.join("\n")
+    format_results(&collect(items).await,false)
 }
 
 #[derive(Default)]
@@ -131,6 +172,14 @@ pub fn plugin_command(args:&[String])->Result<String,&'static str>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn result_quality_and_summary(){
+        assert_eq!(quality("Pin: không phát hiện thông tin"),Quality::Unavailable);
+        assert_eq!(quality("Swap: không được cấu hình"),Quality::Available);
+        assert_eq!(quality("Laptop — tổng quan\nCPU: 20%\nPin: không phát hiện thông tin"),Quality::Partial);
+        let result=ToolResult{tool:Intent::Battery,text:"Pin: không khả dụng".into(),quality:Quality::Unavailable,retried:true};
+        let formatted=format_results(&[result],true);
+        assert!(formatted.contains("0/1 đầy đủ"));assert!(formatted.contains("đã thử lại"));
+    }
     #[test] fn closed_plans(){
         assert_eq!(plan("CPU,RAM"),vec![Intent::Cpu,Intent::Memory]);
         for x in ["CPU,CPU","CPU,EXEC","CPU,RAM,TEMP,LOAD","STATUS,RAM","CPU; id","UNKNOWN",""] {assert!(plan(x).is_empty());}

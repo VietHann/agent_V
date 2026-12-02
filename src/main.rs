@@ -22,10 +22,10 @@ fn authorized(message: &Message, owner: i64, now: u64) -> bool {
         && now.saturating_sub(message.date) <= 180
 }
 
-async fn resolve(text: &str,last_ai:&mut Option<std::time::Instant>,memory:&engine::Memory)->Result<Vec<Intent>,String>{
-    if let Some(plan)=memory.recall(text){return Ok(plan);}
-    let i=intent::parse(text);
-    if i!=Intent::Unknown{return Ok(vec![i]);}
+async fn resolve(text: &str,last_ai:&mut Option<std::time::Instant>,_memory:&engine::Memory)->Result<Vec<Intent>,String>{
+    if let Some(plan)=store::persistent_recall(text){return Ok(plan);}
+    let plan=intent::local_plan(text);
+    if !plan.is_empty(){return Ok(plan);}
     if text.trim().starts_with("/p_"){
         return Ok(engine::plugins().ok().and_then(|p|p.resolve(text)).into_iter().collect());
     }
@@ -65,15 +65,16 @@ async fn run(bot: Bot, owner: i64) {
                     let (response,id,menu,observed)=match plan{
                         Ok(plan) if !plan.is_empty() && store::permitted(&plan)=>{
                             let id=journal.as_mut().map(|j|j.start(&plan));
-                            let response=engine::execute(&plan).await;
-                            memory.remember(&plan);
+                            let results=engine::collect(&plan).await;
+                            let response=engine::format_results(&results,store::detailed_response());
+                            if store::recall_enabled(){memory.remember(&plan);}
                             (response,id,plan==vec![Intent::Help],plan)
                         }
                         Ok(_)=>("Yêu cầu không được hỗ trợ hoặc tool bị tắt. Dùng /help.".into(),None,false,Vec::new()),
                         Err(e)=>(e,None,false,Vec::new()),
                     };
                     let delivered=bot.send(owner,&response,menu).await.is_ok();
-                    if !observed.is_empty(){store::observe(&observed,delivered);}
+                    if !observed.is_empty(){store::observe(&observed,delivered);if delivered{store::transcript(&text,&response,&observed);}}
                     if !delivered{eprintln!("Không gửi được phản hồi Telegram.");}
                     if let (Some(j),Some(id))=(journal.as_mut(),id){j.finish(&id,delivered);}
                 }
@@ -91,7 +92,7 @@ async fn run(bot: Bot, owner: i64) {
 async fn main() -> std::process::ExitCode {
     let args:Vec<String>=std::env::args().skip(1).collect();
     let arg = args.first().cloned();
-    if matches!(arg.as_deref(),Some("--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
+    if matches!(arg.as_deref(),Some("--conversation"|"--conversation-search"|"--conversation-clear"|"--transcript"|"--response-style"|"--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
         return match store::command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Lệnh dữ liệu/tác vụ thất bại. Kiểm tra tham số, quyền file và docs/REQUIREMENTS.md.");std::process::ExitCode::FAILURE}};
     }
     if matches!(arg.as_deref(),Some("--plugin-set"|"--plugin-remove")){
