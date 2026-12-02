@@ -189,6 +189,20 @@ class Dashboard(Gtk.Window):
         self.gpt_result.set_line_wrap(True)
         ai.pack_start(self.gpt_result, False, False, 0)
 
+        assistant = self.page(stack, "assistant", "Trợ lý AI")
+        self.label(assistant, "Dùng model GPT đã chọn. Nội dung gửi tới GPT khi bạn xác nhận; không gửi toàn bộ lịch sử, không cấp quyền thực thi lệnh. Dừng service trước để tránh tranh chấp phiên đăng nhập.")
+        self.ai_prompt = Gtk.Entry(placeholder_text="Nhập câu hỏi hoặc yêu cầu giám sát")
+        assistant.pack_start(self.ai_prompt, False, False, 0)
+        self.ai_output = Gtk.Label(label="Chưa có phản hồi", xalign=0)
+        self.ai_output.set_line_wrap(True)
+        self.ai_output.set_selectable(True)
+        assistant.pack_start(self.ai_output, False, False, 0)
+        self.button(assistant, "Hỏi GPT", lambda: self.ask_local_ai("--gpt-chat"))
+        self.button(assistant, "Xem trước kế hoạch Native Function Calling", lambda: self.ask_local_ai("--gpt-tool-preview"))
+        self.button(assistant, "GPT tóm tắt chỉ số được phép", lambda: self.ask_local_ai("--gpt-health-summary"))
+        self.button(assistant, "GPT tóm tắt thống kê hội thoại", lambda: self.ask_local_ai("--gpt-history-summary"))
+        self.button(assistant, "Xóa nội dung phiên hỏi AI", lambda: (self.ai_prompt.set_text(""), self.ai_output.set_text("Đã xóa nội dung hiển thị.")))
+
         integrations = self.page(stack, "integrations", "Tích hợp")
         self.label(integrations, "Tự phát hiện CLI trong PATH, thư mục người dùng và NVM. Desktop apps lấy từ danh mục GNOME.")
         self.detected_cli = Gtk.Label(label="Đang chờ kiểm tra ứng dụng…", xalign=0)
@@ -313,6 +327,10 @@ class Dashboard(Gtk.Window):
         data.pack_start(self.policy_tool, False, False, 0)
         self.button(data, "Cho phép tool đã chọn", lambda: self.run([AGENT, "--policy-set", self.policy_tool.get_active_text(), "on"], output=self.data_result))
         self.button(data, "Tắt tool đã chọn", lambda: self.run([AGENT, "--policy-set", self.policy_tool.get_active_text(), "off"], output=self.data_result))
+        self.permission_list = Gtk.Label(label="Chưa đọc quyền công cụ.", xalign=0)
+        self.permission_list.set_line_wrap(True)
+        data.pack_start(self.permission_list, False, False, 0)
+        self.button(data, "Làm mới trạng thái quyền", self.refresh_permissions)
 
         conversation = self.page(stack, "conversation", "Hội thoại")
         self.label(conversation, "Mặc định không lưu nguyên văn. Nếu bật, chỉ lưu yêu cầu giám sát được chấp nhận và phản hồi đã gửi tại laptop; tối đa 500 bản ghi, theo retention. Bản backup SQLite có thể chứa nội dung. Không tự gửi lịch sử lên GPT.")
@@ -336,6 +354,9 @@ class Dashboard(Gtk.Window):
         self.tool_result.set_selectable(True)
         self.tool_result.set_line_wrap(True)
         plugins.pack_start(self.tool_result, False, False, 0)
+        self.button(plugins, "Trạng thái alias plugin", lambda: self.run([AGENT, "--aliases-status"], output=self.tool_result))
+        self.button(plugins, "Bật alias plugin", lambda: self.run([AGENT, "--aliases", "on"], output=self.tool_result))
+        self.button(plugins, "Tắt alias plugin", lambda: self.run([AGENT, "--aliases", "off"], output=self.tool_result))
         self.button(plugins, "Danh sách tools", lambda: self.run([AGENT, "--tools"], output=self.tool_result))
         self.button(plugins, "Kiểm tra phiên bản và tương thích manifest", lambda: self.run([AGENT, "--plugin-check"], output=self.tool_result))
         self.button(plugins, "Danh sách alias plugin", lambda: self.run([AGENT, "--plugins"], output=self.tool_result))
@@ -764,6 +785,52 @@ class Dashboard(Gtk.Window):
 
     def refresh_service(self):
         self.run([SYSTEMCTL, "--user", "is-active", "agent-v.service"], output=self.service)
+
+    def refresh_permissions(self):
+        if self.busy:
+            return
+        self.set_busy(True)
+        def worker():
+            try:
+                rows = json.loads(subprocess.check_output([AGENT, "--policy-json"], text=True, timeout=5, stderr=subprocess.DEVNULL))
+                message = "\n".join(row["tool"] + (" — Cho phép" if row["allowed"] else " — Bị tắt") for row in rows)
+                GLib.idle_add(self.finish, True, message, self.permission_list, None, None)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                GLib.idle_add(self.finish, False, "Không đọc được quyền.", self.permission_list, None, None)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def ask_local_ai(self, command):
+        if self.busy:
+            return
+        prompt = self.ai_prompt.get_text().strip()
+        model = self.model_entry.get_text().strip()
+        if not model or (command in ("--gpt-chat", "--gpt-tool-preview") and not prompt):
+            self.notice.set_text("Chọn model và nhập yêu cầu phù hợp.")
+            return
+        detail = {"--gpt-chat": "Gửi câu hỏi đã nhập tới GPT?",
+                  "--gpt-tool-preview": "Gửi yêu cầu tới GPT để xem trước kế hoạch? Không chạy công cụ.",
+                  "--gpt-health-summary": "Gửi chỉ số giám sát được phép tới GPT?",
+                  "--gpt-history-summary": "Gửi thống kê số lượt theo công cụ tới GPT? Không gửi nội dung hội thoại."}[command]
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text=detail)
+        response = dialog.run()
+        dialog.destroy()
+        if response != Gtk.ResponseType.YES:
+            return
+        self.set_busy(True)
+        def worker():
+            try:
+                status = subprocess.run([SYSTEMCTL, "--user", "show", "-p", "ActiveState", "--value", "agent-v.service"], capture_output=True, text=True, timeout=10)
+                if status.returncode != 0 or status.stdout.strip() not in ("inactive", "failed"):
+                    GLib.idle_add(self.block_gpt)
+                    return
+                env = os.environ.copy()
+                env["AGENT_V_GPT_MODEL"] = model
+                result = subprocess.run([AGENT, command], input=prompt, capture_output=True, text=True, env=env, timeout=90)
+                message = result.stdout.strip() if result.returncode == 0 else "GPT chưa trả kết quả hợp lệ. Kiểm tra model, phiên đăng nhập và hỗ trợ API."
+                GLib.idle_add(self.finish, result.returncode == 0, message, self.ai_output, None, None)
+            except (OSError, subprocess.SubprocessError):
+                GLib.idle_add(self.finish, False, "Không kết nối được GPT.", self.ai_output, None, None)
+        threading.Thread(target=worker, daemon=True).start()
 
     def gpt_action(self, command):
         if self.busy:

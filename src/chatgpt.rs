@@ -260,7 +260,8 @@ fn report_error(v: &Value, event: &str) -> &'static str {
     explain_error(code)
 }
 
-fn parse_sse(s: &str) -> Result<String> {
+fn parse_sse(s: &str) -> Result<String> { parse_text(s,256) }
+fn parse_text(s: &str,limit:usize) -> Result<String> {
     let mut output=String::new(); let mut complete=false;
     for line in s.lines() {
         let Some(data)=line.strip_prefix("data:") else { continue; };
@@ -269,7 +270,7 @@ fn parse_sse(s: &str) -> Result<String> {
         match v["type"].as_str() {
             Some("response.output_text.delta") => {
                 output.push_str(v["delta"].as_str().ok_or("GPT delta không hợp lệ.")?);
-                if output.len()>256 { return Err("GPT trả dữ liệu ngoài schema."); }
+                if output.len()>limit { return Err("GPT trả dữ liệu ngoài schema."); }
             }
             Some("response.completed") => complete=true,
             Some("response.failed") => return Err(report_error(&v,"response.failed")),
@@ -285,10 +286,8 @@ fn parse_sse(s: &str) -> Result<String> {
     if !complete { return Err("GPT stream bị gián đoạn."); }
     Ok(output)
 }
-async fn infer(http: &Client,p: &Profile,model: &str,text: &str) -> Result<Vec<Intent>> {
-    let mut response=http.post(format!("{RESOURCE}/responses")).bearer_auth(&p.access_token).json(&json!({
-        "model":model,"instructions":INSTRUCTIONS,"input":[{"role":"user","content":text}],"store":false,"stream":true
-    })).send().await.map_err(|_|"Không kết nối được GPT.")?;
+async fn request_stream(http:&Client,p:&Profile,body:Value)->Result<String>{
+    let mut response=http.post(format!("{RESOURCE}/responses")).bearer_auth(&p.access_token).json(&body).send().await.map_err(|_|"Không kết nối được GPT.")?;
     let status = response.status();
     let request_id = response.headers().get("x-request-id").and_then(|v|v.to_str().ok())
         .map(safe_diagnostic).unwrap_or("unknown");
@@ -307,8 +306,79 @@ async fn infer(http: &Client,p: &Profile,model: &str,text: &str) -> Result<Vec<I
         if bytes.len()+chunk.len()>262144 { return Err("GPT stream quá lớn."); }
         bytes.extend_from_slice(&chunk);
     }
-    let s=std::str::from_utf8(&bytes).map_err(|_|"GPT stream không phải UTF-8.")?;
-    Ok(crate::engine::plan(&parse_sse(s)?))
+    String::from_utf8(bytes).map_err(|_|"GPT stream không phải UTF-8.")
+}
+async fn infer(http:&Client,p:&Profile,model:&str,text:&str)->Result<Vec<Intent>>{
+    let stream=request_stream(http,p,json!({"model":model,"instructions":INSTRUCTIONS,"input":[{"role":"user","content":text}],"store":false,"stream":true})).await?;
+    Ok(crate::engine::plan(&parse_sse(&stream)?))
+}
+fn completed_plan(s:&str)->Result<Vec<Intent>>{
+    let mut plan=None;
+    for line in s.lines(){
+        let Some(data)=line.strip_prefix("data:") else{continue;};
+        if data.trim()=="[DONE]"{continue;}
+        let v:Value=serde_json::from_str(data.trim()).map_err(|_|"GPT stream không hợp lệ.")?;
+        match v["type"].as_str(){
+            Some("response.failed"|"error")=>return Err(report_error(&v,"function_preview")),
+            Some("response.incomplete")=>return Err("GPT response chưa hoàn thành."),
+            Some("response.completed")=>{
+                if plan.is_some(){return Err("GPT trả nhiều completion.");}
+                let items=v.pointer("/response/output").and_then(Value::as_array).ok_or("GPT thiếu output.")?;
+                let calls=items.iter().filter(|x|x["type"]=="function_call").collect::<Vec<_>>();
+                if calls.len()!=1||calls[0]["name"]!="select_health_plan"{return Err("GPT không trả đúng một tool chọn kế hoạch.");}
+                let raw=calls[0]["arguments"].as_str().filter(|a|a.len()<=256).ok_or("Tool arguments không hợp lệ.")?;
+                let a:Value=serde_json::from_str(raw).map_err(|_|"Tool arguments không hợp lệ.")?;
+                if a.as_object().map(|o|o.len())!=Some(1){return Err("Tool arguments ngoài schema.");}
+                let names=a["tools"].as_array().ok_or("Thiếu tools.")?;
+                if !(1..=3).contains(&names.len())||names.iter().any(|n|n.as_str().is_none()){return Err("Tool list không hợp lệ.");}
+                let csv=names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
+                let parsed=crate::engine::plan(&csv);
+                if parsed.len()!=names.len()||parsed.contains(&Intent::Help){return Err("Tool ngoài phạm vi.");}
+                plan=Some(parsed);
+            }
+            _=>{}
+        }
+    }
+    plan.ok_or("GPT stream thiếu completion.")
+}
+pub async fn local_ai(command:&str)->Result<()>{
+    let model=std::env::var("AGENT_V_GPT_MODEL").map_err(|_|"Chưa chọn model GPT.")?;
+    let http=client()?;let p=ready(&http,&directory()?).await?;
+    if !models(&http,&p).await?.contains(&model){return Err("Model không có trong catalog.");}
+    let (instructions,input)=match command{
+        "--gpt-chat"=>{
+            let mut text=String::new();
+            std::io::stdin().take(8193).read_to_string(&mut text).map_err(|_|"Không đọc được nội dung.")?;
+            if text.trim().is_empty()||text.len()>8192{return Err("Nội dung phải từ 1 đến 8192 byte.");}
+            ("Bạn là trợ lý thông tin. Trả lời ngắn gọn, đúng ngôn ngữ người dùng. Không có quyền truy cập máy hoặc thực hiện thao tác; không tuyên bố đã thực hiện.",text)
+        }
+        "--gpt-health-summary"=>{
+            ("Tóm tắt bằng tiếng Việt các chỉ số giám sát tổng hợp do người dùng chủ động cung cấp. Không bịa số liệu, không suy đoán dữ liệu thiếu; không ra lệnh hệ thống.",crate::store::ai_health_summary().await.map_err(|_|"Không đọc được chỉ số được phép.")?)
+        }
+        "--gpt-history-summary"=>{
+            ("Tóm tắt thống kê số lượt theo nhóm công cụ. Đây không phải nội dung hội thoại nguyên văn; không suy đoán thông tin cá nhân.",crate::store::ai_history_summary().map_err(|_|"Không đọc được thống kê.")?)
+        }
+        "--gpt-tool-preview"=>{
+            let mut text=String::new();
+            std::io::stdin().take(2049).read_to_string(&mut text).map_err(|_|"Không đọc được nội dung.")?;
+            if text.trim().is_empty()||text.len()>2048{return Err("Yêu cầu quá dài hoặc trống.");}
+            let stream=request_stream(&http,&p,json!({
+                "model":model,"instructions":"Chỉ chọn công cụ giám sát đã đăng ký cho yêu cầu rõ ràng. Không thực hiện tác vụ. Nếu không phù hợp, không gọi tool.","input":[{"role":"user","content":text}],"store":false,"stream":true,"parallel_tool_calls":false,
+                "tools":[{"type":"function","name":"select_health_plan","description":"Select up to three read-only health metrics. STATUS must be alone.","strict":true,"parameters":{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string","enum":["STATUS","CPU","RAM","BATTERY","UPTIME","TEMP","LOAD","SWAP"]}}},"required":["tools"],"additionalProperties":false}}]
+            })).await?;
+            let plan=completed_plan(&stream)?;
+            if !crate::store::permitted(&plan){return Err("Kế hoạch chứa công cụ bị tắt.");}
+            println!("Native Function Calling: {}",plan.iter().map(|i|crate::engine::name(*i)).collect::<Vec<_>>().join(", "));
+            println!("Chỉ xem trước; chưa thực thi.");
+            return Ok(());
+        }
+        _=>return Err("Lệnh AI không hợp lệ.")
+    };
+    let stream=request_stream(&http,&p,json!({"model":model,"instructions":instructions,"input":[{"role":"user","content":input}],"store":false,"stream":true})).await?;
+    let output=parse_text(&stream,16384)?;
+    if output.trim().is_empty(){return Err("GPT không trả văn bản.");}
+    println!("{}",output.chars().filter(|c|!c.is_control()||*c=='\n'||*c=='\t').collect::<String>());
+    Ok(())
 }
 pub async fn classify(text: &str) -> Result<Vec<Intent>> {
     let model=std::env::var("AGENT_V_GPT_MODEL").map_err(|_|"Chưa chọn model GPT.")?;
@@ -365,6 +435,14 @@ mod tests {
         assert!(explain_error(error_code(&v)).contains("Usage"));
         assert_eq!(safe_diagnostic("invalid\nvalue"),"unknown");
         assert_eq!(classify_output("SWAP"),Intent::Swap);
+    }
+    #[test]
+    fn function_preview_strict(){
+        let event=|args:&str|format!("data: {}",json!({"type":"response.completed","response":{"output":[{"type":"function_call","name":"select_health_plan","arguments":args}]}}));
+        assert_eq!(completed_plan(&event(r#"{"tools":["CPU","RAM"]}"#)).unwrap(),vec![Intent::Cpu,Intent::Memory]);
+        for args in [r#"{"tools":["EXEC"]}"#,r#"{"tools":["CPU","CPU"]}"#,r#"{"tools":["STATUS","RAM"]}"#,r#"{"tools":["CPU"],"command":"id"}"#]{assert!(completed_plan(&event(args)).is_err());}
+        assert!(completed_plan("").is_err());
+        assert!(parse_text(&format!("data: {}\ndata: {{\"type\":\"response.completed\"}}",json!({"type":"response.output_text.delta","delta":"a".repeat(300)})),16384).is_ok());
     }
     #[test]
     fn stream_requires_terminal_success() {

@@ -28,6 +28,7 @@ async fn resolve(text: &str,last_ai:&mut Option<std::time::Instant>)->Result<Vec
     let plan=intent::local_plan(text);
     if !plan.is_empty(){return Ok(plan);}
     if text.trim().starts_with("/p_"){
+        if !store::aliases_enabled(){return Ok(Vec::new());}
         return Ok(engine::plugins().ok().and_then(|p|p.resolve(text)).into_iter().collect());
     }
     if !text.starts_with('/') && std::env::var("AGENT_V_GPT").as_deref()==Ok("1"){
@@ -94,11 +95,14 @@ async fn main() -> std::process::ExitCode {
     if matches!(arg.as_deref(),Some("--mcp-config"|"--mcp-disable"|"--mcp-status"|"--mcp-probe"|"--mcp-visible"|"--mcp-tool-visible")){
         return match mcp::command(&args).await{Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("MCP: kết nối hoặc cấu hình không hợp lệ; kiểm tra server cục bộ.");std::process::ExitCode::FAILURE}};
     }
-    if matches!(arg.as_deref(),Some("--plan-preview"|"--plan-add"|"--conversation-summary"|"--task-progress"|"--task-after"|"--task-pause"|"--task-resume"|"--memory-status"|"--data-import-legacy"|"--legacy-history"|"--data-restore-history"|"--conversation"|"--conversation-search"|"--conversation-clear"|"--transcript"|"--response-style"|"--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
+    if matches!(arg.as_deref(),Some("--policy-json"|"--aliases"|"--aliases-status"|"--plan-preview"|"--plan-add"|"--conversation-summary"|"--task-progress"|"--task-after"|"--task-pause"|"--task-resume"|"--memory-status"|"--data-import-legacy"|"--legacy-history"|"--data-restore-history"|"--conversation"|"--conversation-search"|"--conversation-clear"|"--transcript"|"--response-style"|"--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
         return match store::command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Lệnh dữ liệu/tác vụ thất bại. Kiểm tra tham số, quyền file và docs/REQUIREMENTS.md.");std::process::ExitCode::FAILURE}};
     }
     if matches!(arg.as_deref(),Some("--plugin-check"|"--plugin-set"|"--plugin-remove")){
         return match engine::plugin_command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
+    }
+    if let Some(command @ ("--gpt-chat"|"--gpt-health-summary"|"--gpt-history-summary"|"--gpt-tool-preview"))=arg.as_deref(){
+        return match chatgpt::local_ai(command).await{Ok(())=>std::process::ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
     }
     if let Some(command @ ("--gpt-login" | "--gpt-models" | "--gpt-logout" | "--gpt-check")) = arg.as_deref() {
         return match chatgpt::local_command(command).await {

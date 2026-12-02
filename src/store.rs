@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS policy(tool TEXT PRIMARY KEY, enabled INTEGER NOT NUL
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, plan TEXT NOT NULL, delivered INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS conversation(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, request TEXT NOT NULL, reply TEXT NOT NULL, plan TEXT NOT NULL);
-INSERT OR IGNORE INTO settings VALUES('retention_days',30),('memory_enabled',1),('transcript_enabled',0),('detailed_response',0);
+INSERT OR IGNORE INTO settings VALUES('retention_days',30),('memory_enabled',1),('transcript_enabled',0),('detailed_response',0),('aliases_enabled',1);
 "#;
 fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64}
 fn private_dir()->Result<PathBuf>{
@@ -273,6 +273,23 @@ fn conversation(db:&Connection,query:&str)->Result<String>{
  let rows=q.query_map([query],|r|Ok(serde_json::json!({"at":r.get::<_,i64>(0)?,"request":r.get::<_,String>(1)?,"reply":r.get::<_,String>(2)?,"plan":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
  Ok(serde_json::to_string(&rows)?)
 }
+pub async fn ai_health_summary()->Result<String>{
+ let db=open()?;
+ let items=[Intent::Cpu,Intent::Memory,Intent::Battery,Intent::Temperature,Intent::Swap,Intent::Load,Intent::Uptime];
+ let mut result=Vec::new();
+ for item in items{if allowed(&db,&[item])?{result.extend(engine::collect(&[item]).await);}}
+ if result.is_empty(){return Err("Không có công cụ được phép".into());}
+ Ok(engine::format_results(&result,true))
+}
+pub fn ai_history_summary()->Result<String>{
+ let db=open()?;
+ let mut q=db.prepare("SELECT plan,count(*) FROM conversation GROUP BY plan ORDER BY count(*) DESC LIMIT 20")?;
+ let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+ let safe=rows.into_iter().filter_map(|(plan,n)|{let items=engine::plan(&plan);if items.is_empty(){None}else{Some(format!("{}: {} lượt",encode(&items),n))}}).collect::<Vec<_>>();
+ if safe.is_empty(){return Err("Chưa có thống kê hội thoại".into());}
+ Ok(safe.join("\n"))
+}
+pub fn aliases_enabled()->bool{open().and_then(|db|setting(&db,"aliases_enabled")).unwrap_or(0)==1}
 fn history(db:&Connection)->Result<String>{
  let mut q=db.prepare("SELECT plan,count(*),sum(delivered) FROM observations GROUP BY plan ORDER BY count(*) DESC,plan LIMIT 20")?;
  let rows=q.query_map([],|r|Ok(format!("{} | {} yêu cầu | {} đã gửi",r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?;
@@ -378,6 +395,15 @@ pub fn command(args:&[String])->Result<String>{
   ["--schedule-list"]=>{let rows=schedules(&db)?;Ok(if rows.is_empty(){"Chưa có lịch định kỳ".into()}else{rows.into_iter().map(|s|format!("{} | {} | mỗi {} giây | next {} | ưu tiên {}",s.id,s.plan,s.interval_seconds,s.next_due,s.priority)).collect::<Vec<_>>().join("\n")})}
   ["--schedule-add",plan,interval,priority,attempts]=>Ok(format!("Đã tạo lịch: {}",add_schedule(&mut db,plan,interval.parse()?,priority.parse()?,attempts.parse()?)?)),
   ["--schedule-remove",id]=>{if db.execute("DELETE FROM schedules WHERE id=?1",[id])?!=1{return Err("Không tìm thấy lịch".into());}Ok("Đã dừng lịch tương lai; tác vụ đã tạo vẫn nằm trong queue.".into())}
+  ["--policy-json"]=>{
+   let mut rows=Vec::new();
+   for name in ["STATUS","CPU","RAM","SWAP","BATTERY","TEMP","LOAD","UPTIME","HELP"]{
+    rows.push(serde_json::json!({"tool":name,"allowed":allowed(&db,&[engine::from_name(name)])?}));
+   }
+   Ok(serde_json::to_string(&rows)?)
+  }
+  ["--aliases",mode] if matches!(*mode,"on"|"off")=>{db.execute("UPDATE settings SET value=?1 WHERE key='aliases_enabled'",[(*mode=="on") as i64])?;Ok("Đã cập nhật trạng thái alias plugin".into())}
+  ["--aliases-status"]=>Ok(if setting(&db,"aliases_enabled")?==1{"ON".into()}else{"OFF".into()}),
   ["--policy"]=>{let mut lines=Vec::new();for tool in ["STATUS","CPU","RAM","SWAP","BATTERY","TEMP","LOAD","UPTIME","HELP"]{lines.push(format!("{tool}: {}",if allowed(&db,&[engine::from_name(tool)])?{"ON"}else{"OFF"}));}Ok(lines.join("\n"))}
   ["--policy-set",tool,state]=>{
    if engine::from_name(tool)==Intent::Unknown||*tool=="HELP"||!matches!(*state,"on"|"off"){return Err("Tool hoặc trạng thái không hợp lệ".into());}
