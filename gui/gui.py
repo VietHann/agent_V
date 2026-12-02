@@ -82,6 +82,38 @@ def save_config(values):
             os.unlink(name)
 
 
+def load_ui_preferences():
+    path = Path.home() / ".config/agent-v/ui.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return {}
+        info = path.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 32768:
+            return {}
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_ui_preferences(value):
+    directory = Path.home() / ".config/agent-v"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise OSError("Unsafe settings directory")
+    fd, name = tempfile.mkstemp(prefix=".ui-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(value, output, ensure_ascii=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(name, directory / "ui.json")
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
 class Dashboard(Gtk.Window):
     def __init__(self):
         super().__init__(title="Agent V — Trung tâm quản lý")
@@ -96,6 +128,9 @@ class Dashboard(Gtk.Window):
         self.event_seen = None
         self.local_log = deque(maxlen=100)
         self.monitor_timer = None
+        self.ui_preferences = load_ui_preferences()
+        self.integration_poll_busy = False
+        self.integration_timer = None
         self.queue_timer = None
         self.service_timer = None
         self.service_poll_busy = False
@@ -220,6 +255,9 @@ class Dashboard(Gtk.Window):
         integrations.pack_start(self.integration_metadata, False, False, 0)
         self.button(integrations, "Quét lại ứng dụng và CLI", self.scan_integrations)
         self.button(integrations, "Kiểm tra phiên bản / khả năng tích hợp", self.refresh_integration_metadata)
+        self.integration_auto = Gtk.CheckButton(label="Tự cập nhật nhận diện khi mở trang Tích hợp")
+        self.integration_auto.set_active(True)
+        integrations.pack_start(self.integration_auto, False, False, 0)
         self.app_monitor = Gio.AppInfoMonitor.get()
         self.app_monitor.connect("changed", self.on_apps_changed)
         self.apps = Gtk.ComboBoxText()
@@ -230,12 +268,18 @@ class Dashboard(Gtk.Window):
         integrations.pack_start(self.app_detail, False, False, 0)
         self.apps.connect("changed", self.describe_app)
         self.button(integrations, "Mở ứng dụng đã chọn tại máy", self.open_app)
-        self.workspace_label = Gtk.Label(label="Chưa chọn workspace. Chỉ dùng cục bộ trong phiên GUI.", xalign=0)
+        self.workspace_label = Gtk.Label(label="Chưa chọn workspace. Danh sách chỉ lưu cục bộ.", xalign=0)
         self.workspace_label.set_line_wrap(True)
         integrations.pack_start(self.workspace_label, False, False, 0)
         self.button(integrations, "Chọn thư mục workspace", self.choose_workspace)
         self.button(integrations, "Mở thư mục workspace đã chọn", self.open_workspace)
         self.button(integrations, "Mở workspace bằng VS Code tại máy", self.open_vscode_workspace)
+        self.workspace_recent = Gtk.ComboBoxText()
+        integrations.pack_start(self.workspace_recent, False, False, 0)
+        self.workspace_recent.connect("changed", self.select_recent_workspace)
+        self.button(integrations, "Xóa lịch sử workspace", self.clear_recent_workspaces)
+        self.button(integrations, "Mở workspace bằng ứng dụng desktop đã chọn", self.open_selected_workspace)
+        self.refresh_recent_workspaces()
         self.label(integrations, "Codex CLI chưa có adapter điều phối. MCP chỉ đọc metadata từ trang MCP, không gọi tool hoặc gửi prompt từ Telegram.")
         self.button(integrations, "Mở tài liệu tích hợp", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/blob/main/docs/RESEARCH.md"]))
 
@@ -451,6 +495,8 @@ class Dashboard(Gtk.Window):
             GLib.source_remove(self.queue_timer)
         if self.service_timer is not None:
             GLib.source_remove(self.service_timer)
+        if self.integration_timer is not None:
+            GLib.source_remove(self.integration_timer)
         if getattr(self, "app_monitor", None) is not None:
             self.app_monitor.disconnect_by_func(self.on_apps_changed)
 
@@ -719,6 +765,64 @@ class Dashboard(Gtk.Window):
         except GLib.Error:
             self.notice.set_text("Không mở được workspace bằng VS Code.")
 
+    def persist_ui(self):
+        try:
+            save_ui_preferences(self.ui_preferences)
+        except OSError:
+            self.notice.set_text("Không lưu được tùy chọn cục bộ.")
+
+    def refresh_recent_workspaces(self):
+        self.workspace_recent.remove_all()
+        recent = self.ui_preferences.get("workspaces", [])
+        if not isinstance(recent, list):
+            recent = []
+        recent = [p for p in recent[:10] if isinstance(p, str) and os.path.isabs(p) and len(p) <= 4096]
+        self.ui_preferences["workspaces"] = recent
+        for path in recent:
+            self.workspace_recent.append_text(path)
+
+    def select_recent_workspace(self, widget):
+        path = widget.get_active_text()
+        if path and os.path.isdir(path):
+            self.workspace = path
+            self.workspace_label.set_text(path)
+        elif path:
+            self.workspace = None
+            self.workspace_label.set_text("Workspace không còn tồn tại.")
+
+    def remember_workspace(self, folder):
+        recent = self.ui_preferences.get("workspaces", [])
+        self.ui_preferences["workspaces"] = [folder] + [p for p in recent if p != folder][:9]
+        self.persist_ui()
+        self.refresh_recent_workspaces()
+        self.workspace_recent.set_active(0)
+
+    def clear_recent_workspaces(self):
+        self.ui_preferences["workspaces"] = []
+        self.workspace = None
+        self.workspace_label.set_text("Đã xóa danh sách workspace cục bộ.")
+        self.persist_ui()
+        self.refresh_recent_workspaces()
+
+    def open_selected_workspace(self):
+        folder = getattr(self, "workspace", None)
+        index = self.apps.get_active()
+        if not folder or not os.path.isdir(folder) or index < 0 or index >= len(self.local_apps):
+            self.notice.set_text("Chọn workspace và ứng dụng desktop trước.")
+            return
+        app = self.local_apps[index]
+        if not app.supports_files() and not app.supports_uris():
+            self.notice.set_text("Ứng dụng không khai báo hỗ trợ mở file/thư mục.")
+            return
+        try:
+            if app.supports_files():
+                ok = app.launch([Gio.File.new_for_path(folder)], None)
+            else:
+                ok = app.launch_uris([Gio.File.new_for_path(folder).get_uri()], None)
+            self.notice.set_text("Đã yêu cầu ứng dụng mở workspace." if ok else "Ứng dụng từ chối workspace.")
+        except GLib.Error:
+            self.notice.set_text("Không mở được workspace bằng ứng dụng này.")
+
     def choose_workspace(self):
         dialog = Gtk.FileChooserDialog(title="Chọn workspace", parent=self, action=Gtk.FileChooserAction.SELECT_FOLDER)
         dialog.add_buttons("Hủy", Gtk.ResponseType.CANCEL, "Chọn", Gtk.ResponseType.OK)
@@ -727,6 +831,7 @@ class Dashboard(Gtk.Window):
             if folder and os.path.isdir(folder):
                 self.workspace = folder
                 self.workspace_label.set_text(folder)
+                self.remember_workspace(folder)
         dialog.destroy()
 
     def open_workspace(self):
@@ -754,6 +859,15 @@ class Dashboard(Gtk.Window):
             self.refresh_queue()
         elif page == "overview":
             self.refresh_service()
+        elif page == "integrations" and not self.busy:
+            self.refresh_integration_metadata()
+
+    def poll_integrations(self):
+        if self.closing:
+            return False
+        if self.integration_auto.get_active() and self.metric_stack.get_visible_child_name() == "integrations" and not self.busy:
+            self.refresh_integration_metadata()
+        return True
 
     def scan_integrations(self):
         self.discover_apps()
@@ -761,16 +875,18 @@ class Dashboard(Gtk.Window):
         self.run([AGENT, "--integrations"], output=self.detected_cli)
 
     def discover_apps(self):
+        selected = self.local_apps[self.apps.get_active()].get_id() if 0 <= self.apps.get_active() < len(self.local_apps) else None
         self.apps.remove_all()
         self.local_apps = []
-        names = ("agy lab", "agy-lab", "agylab", "antigravity", "visual studio code", "codex", "obsidian")
+        names = ("agy lab", "agy-lab", "agylab", "antigravity", "visual studio code", "codex", "obsidian", "claude", "gemini")
         for app in Gio.AppInfo.get_all():
             name = app.get_name()
             if app.should_show() and any(key in name.casefold() for key in names):
                 self.local_apps.append(app)
                 self.apps.append_text(name)
         if self.local_apps:
-            self.apps.set_active(0)
+            index = next((i for i, app in enumerate(self.local_apps) if selected and app.get_id() == selected), 0)
+            self.apps.set_active(index)
         self.notice.set_text(f"Phát hiện {len(self.local_apps)} ứng dụng desktop tương thích.")
 
     def open_app(self):
@@ -1008,6 +1124,7 @@ if __name__ == "__main__":
     else:
         window.monitor_timer = GLib.timeout_add_seconds(10, window.poll_task_events)
         window.queue_timer = GLib.timeout_add_seconds(5, window.poll_queue)
+        window.integration_timer = GLib.timeout_add_seconds(30, window.poll_integrations)
         window.service_timer = GLib.timeout_add_seconds(15, window.poll_service)
         GLib.idle_add(lambda: (window.poll_service(), False)[1])
         GLib.idle_add(lambda: (window.scan_integrations(), False)[1])
