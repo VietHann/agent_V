@@ -69,8 +69,12 @@ async fn run(bot: Bot, owner: i64) {
                         Ok(plan) if !plan.is_empty() && store::permitted(&plan)=>{
                             let id=journal.as_mut().map(|j|j.start(&plan));
                             let results=engine::collect(&plan).await;
-                            let response=engine::format_results(&results,store::detailed_response());
-                            (response,id,plan==vec![Intent::Help],plan)
+                            if !store::permitted(&plan){
+                                ("Quyền công cụ đã thay đổi; không gửi kết quả.".into(),id,false,Vec::new())
+                            }else{
+                                let response=engine::format_results(&results,store::detailed_response());
+                                (response,id,plan==vec![Intent::Help],plan)
+                            }
                         }
                         Ok(_)=>("Yêu cầu không được hỗ trợ hoặc tool bị tắt. Dùng /help.".into(),None,false,Vec::new()),
                         Err(e)=>(e,None,false,Vec::new()),
@@ -94,6 +98,18 @@ async fn run(bot: Bot, owner: i64) {
 async fn main() -> std::process::ExitCode {
     let args:Vec<String>=std::env::args().skip(1).collect();
     let arg = args.first().cloned();
+    if arg.as_deref()==Some("--gpt-validate-context"){
+        if args.len()!=1{return std::process::ExitCode::FAILURE;}
+        return match chatgpt::validate_context_local(){Ok(())=>std::process::ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
+    }
+    if arg.as_deref()==Some("--ai-summary-preview"){
+        let result=match args.get(1).map(String::as_str){
+            Some("health") if args.len()==2=>store::ai_health_summary().await,
+            Some("history") if args.len()==2=>store::ai_history_summary(),
+            _=>return std::process::ExitCode::FAILURE
+        };
+        return match result{Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Không có dữ liệu tổng hợp được phép.");std::process::ExitCode::FAILURE}};
+    }
     if arg.as_deref()==Some("--read-local"){
         if args.len()!=2{eprintln!("Cần một yêu cầu giám sát");return std::process::ExitCode::FAILURE;}
         return match engine::local_read(&args[1]).await{Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};

@@ -343,6 +343,9 @@ pub async fn ai_health_summary()->Result<String>{
  let items=[Intent::Cpu,Intent::Memory,Intent::Battery,Intent::Temperature,Intent::Swap,Intent::Load,Intent::Uptime];
  let mut result=Vec::new();
  for item in items{if allowed(&db,&[item])?{result.extend(engine::collect(&[item]).await);}}
+ let mut checked=Vec::new();
+ for row in result{if allowed(&db,&[row.tool])?{checked.push(row);}}
+ let result=checked;
  if result.is_empty(){return Err("Không có công cụ được phép".into());}
  Ok(engine::format_results(&result,true))
 }
@@ -372,6 +375,7 @@ fn import_legacy(db:&mut Connection,path:&Path)->Result<usize>{
   let Some(id)=r["id"].as_str().filter(|v|uuid::Uuid::parse_str(v).is_ok()) else{continue;};
   let Some(status)=r["status"].as_str().filter(|v|matches!(*v,"COMPLETED"|"DELIVERY_FAILED"|"INTERRUPTED")) else{continue;};
   let Some(tools)=r["tools"].as_array() else{continue;};
+  if tools.iter().any(|x|x.as_str().is_none()){continue;}
   let plan=tools.iter().filter_map(|x|x.as_str()).collect::<Vec<_>>().join(",");
   let items=engine::plan(&plan);
   if items.is_empty()||items.contains(&Intent::Help){continue;}

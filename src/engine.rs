@@ -78,6 +78,7 @@ pub async fn local_read(text:&str)->Result<String,&'static str>{
     if !valid_plan(&items)||items.contains(&Intent::Help)||!crate::store::permitted(&items){return Err("Kế hoạch không hợp lệ hoặc công cụ bị tắt");}
     let started=Instant::now();
     let results=tokio::time::timeout(Duration::from_secs(15),collect(&items)).await.map_err(|_|"Hết thời gian đọc chỉ số")?;
+    if !crate::store::permitted(&items){return Err("Quyền công cụ đã thay đổi trong lúc đọc.");}
     let rows=results.iter().map(|r|serde_json::json!({"tool":name(r.tool),"quality":match r.quality{Quality::Available=>"available",Quality::Partial=>"partial",Quality::Unavailable=>"unavailable"},"retried":r.retried,"text":r.text})).collect::<Vec<_>>();
     Ok(serde_json::json!({"elapsed_ms":started.elapsed().as_millis() as u64,"results":rows,"summary":format_results(&results,true)}).to_string())
 }

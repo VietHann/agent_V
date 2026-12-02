@@ -316,6 +316,7 @@ class Dashboard(Gtk.Window):
         self.label(assistant, "Dùng model GPT đã chọn. Nội dung gửi tới GPT khi bạn xác nhận; không gửi toàn bộ lịch sử, không cấp quyền thực thi lệnh. Dừng service trước để tránh tranh chấp phiên đăng nhập.")
         self.ai_turns = []
         self.ai_last_prompt = ""
+        self.ai_session_model = None
         self.ai_prompt = Gtk.TextView()
         self.ai_prompt.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.ai_prompt.set_size_request(-1, 100)
@@ -345,6 +346,9 @@ class Dashboard(Gtk.Window):
         self.button(assistant, "Xem lại ngữ cảnh được phép gửi", self.preview_ai_context)
         self.button(assistant, "Nạp lại câu hỏi gần nhất", self.restore_ai_prompt)
         self.button(assistant, "Xem trước kế hoạch Native Function Calling", lambda: self.ask_local_ai("--gpt-tool-preview"))
+        self.button(assistant, "Xem trước chỉ số cục bộ (không gửi GPT)", lambda: self.run([AGENT, "--ai-summary-preview", "health"], output=self.ai_aux_output))
+        self.button(assistant, "Xem trước thống kê hội thoại (không gửi GPT)", lambda: self.run([AGENT, "--ai-summary-preview", "history"], output=self.ai_aux_output))
+        self.label(assistant, "Bản xem trước chỉ để tham khảo; khi yêu cầu GPT tóm tắt, dữ liệu được đọc lại.")
         self.button(assistant, "GPT tóm tắt chỉ số được phép", lambda: self.ask_local_ai("--gpt-health-summary"))
         self.button(assistant, "GPT tóm tắt thống kê hội thoại", lambda: self.ask_local_ai("--gpt-history-summary"))
         self.button(assistant, "Bắt đầu phiên AI mới", self.clear_ai_session)
@@ -1587,18 +1591,22 @@ class Dashboard(Gtk.Window):
         if self.busy:
             return
         self.ai_turns.clear()
+        self.ai_session_model = None
         self.ai_last_prompt = ""
         self.ai_prompt.get_buffer().set_text("")
         self.ai_output.set_text("Phiên mới; ngữ cảnh cũ đã bỏ khỏi phiên GUI.")
         self.ai_aux_output.set_text("")
         self.ai_context.set_active(False)
 
-    def receive_ai_reply(self, ok, message, prompt, command):
+    def receive_ai_reply(self, ok, message, prompt, command, model):
         if self.closing:
             return False
         self.set_busy(False)
         if command in ("--gpt-chat", "--gpt-chat-context"):
             if ok:
+                if self.ai_session_model != model:
+                    self.ai_turns.clear()
+                self.ai_session_model = model
                 self.ai_turns.append({"user": prompt, "assistant": message})
                 self.ai_turns = self.ai_turns[-4:]
                 self.ai_output.set_text("\n\n".join("Bạn: " + t["user"] + "\nGPT: " + t["assistant"] for t in self.ai_turns))
@@ -1627,6 +1635,9 @@ class Dashboard(Gtk.Window):
                   "--gpt-health-summary": "Gửi chỉ số giám sát được phép tới GPT?",
                   "--gpt-history-summary": "Gửi thống kê số lượt theo công cụ tới GPT? Không gửi nội dung hội thoại."}[command]
         if command == "--gpt-chat" and self.ai_context.get_active():
+            if self.ai_turns and self.ai_session_model != model:
+                self.notice.set_text("Model đã thay đổi. Bắt đầu phiên mới hoặc tắt ngữ cảnh trước khi gửi.")
+                return
             history = bounded_chat_history(self.ai_turns, prompt)
             detail = "Gửi câu hỏi hiện tại cùng " + str(len(history)) + " lượt hỏi–đáp trước tới GPT?"
             payload = json.dumps({"prompt": prompt, "history": history}, ensure_ascii=False)
@@ -1651,9 +1662,9 @@ class Dashboard(Gtk.Window):
                 env["AGENT_V_GPT_MODEL"] = model
                 result = subprocess.run([AGENT, command], input=payload, capture_output=True, text=True, env=env, timeout=90)
                 message = result.stdout.strip() if result.returncode == 0 else "GPT chưa trả kết quả hợp lệ. Kiểm tra model, phiên đăng nhập và hỗ trợ API."
-                GLib.idle_add(self.receive_ai_reply, result.returncode == 0, message[:16384], prompt, command)
+                GLib.idle_add(self.receive_ai_reply, result.returncode == 0, message[:16384], prompt, command, model)
             except (OSError, subprocess.SubprocessError):
-                GLib.idle_add(self.receive_ai_reply, False, "Không kết nối được GPT.", prompt, command)
+                GLib.idle_add(self.receive_ai_reply, False, "Không kết nối được GPT.", prompt, command, model)
         threading.Thread(target=worker, daemon=True).start()
 
     def gpt_action(self, command):
