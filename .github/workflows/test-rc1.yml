@@ -1,0 +1,78 @@
+name: Agent V v1.1.0-rc.1 test package
+on:
+  push:
+    branches: ['test/v1.1.0-rc.1']
+permissions:
+  contents: read
+concurrency:
+  group: test-v1.1.0-rc.1
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify test version
+        run: |
+          test "$GITHUB_REF" = refs/heads/test/v1.1.0-rc.1
+          grep -Fx 'version = "1.1.0-rc.1"' Cargo.toml
+      - name: Install toolchain and GUI dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y python3-gi gir1.2-gtk-3.0 xvfb xauth
+      - name: Test
+        run: |
+          cargo generate-lockfile
+          cargo test --locked --all-targets
+          /usr/bin/python3 -m py_compile gui/gui.py
+          HOME="$(mktemp -d)" /usr/bin/python3 gui/test_gui.py
+          HOME="$(mktemp -d)" xvfb-run -a /usr/bin/python3 gui/test_interaction.py
+      - name: Build test binary and package
+        env:
+          AGENT_V_RELEASE_BUILD: '1'
+        run: |
+          cargo build --release --locked
+          target/release/agent-v --version
+          target/release/agent-v --about
+          HOME="$(mktemp -d)" target/release/agent-v --data-check
+          sh scripts/package-deb.sh
+          test "$(dpkg-deb -f dist/agent-v_1.1.0~rc.1_amd64.deb Version)" = '1.1.0~rc.1'
+          dpkg-deb --contents dist/agent-v_1.1.0~rc.1_amd64.deb
+          (cd dist && sha256sum agent-v_1.1.0~rc.1_amd64.deb > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: agent-v-v1.1.0-rc.1-test-amd64
+          path: |
+            dist/agent-v_1.1.0~rc.1_amd64.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+  publish-test:
+    needs: build
+    if: github.ref == 'refs/heads/test/v1.1.0-rc.1'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: agent-v-v1.1.0-rc.1-test-amd64
+          path: dist
+      - name: Publish test prerelease only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=v1.1.0-rc.1
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/test/v1.1.0-rc.1" --jq .commit.sha)" = "$GITHUB_SHA"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Test release already exists; not overwriting.'
+            exit 1
+          fi
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Agent V v1.1.0-rc.1 — Ubuntu test build' --prerelease --latest=false --notes 'Bản thử nghiệm do maintainer yêu cầu để nghiệm thu trên Ubuntu 24.04 amd64, dựa trên 22 đợt phát triển. Không phải stable, không thay thế kênh cập nhật chính thức v1.0.1. Gói có cùng tên agent-v nên khi cài sẽ thay bản đang cài; sao lưu dữ liệu trước. CI và benchmark cục bộ đã chạy; GPT, Telegram, systemd/Wayland, MCP thực tế và các chức năng tích hợp cần kiểm thử riêng. MCP chỉ metadata, điều phối coding agent vẫn thủ công. Chưa nghiệm thu toàn bộ sản phẩm.' dist/agent-v_1.1.0~rc.1_amd64.deb dist/SHA256SUMS

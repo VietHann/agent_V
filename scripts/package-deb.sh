@@ -3,6 +3,10 @@ set -eu
 cd "$(dirname "$0")/.."
 version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 test -n "$version"
+# Debian sorts a tilde prerelease before the final numeric version.
+case "$version" in
+    1.1.0-rc.1) version=1.1.0~rc.1 ;;
+esac
 test -x target/release/agent-v
 mkdir -p dist
 stage="$(mktemp -d)"
