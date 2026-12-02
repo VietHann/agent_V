@@ -104,7 +104,7 @@ async fn main() -> std::process::ExitCode {
     if matches!(arg.as_deref(),Some("--mcp-config"|"--mcp-disable"|"--mcp-status"|"--mcp-probe"|"--mcp-visible"|"--mcp-tool-visible")){
         return match mcp::command(&args).await{Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("MCP: kết nối hoặc cấu hình không hợp lệ; kiểm tra server cục bộ.");std::process::ExitCode::FAILURE}};
     }
-    if matches!(arg.as_deref(),Some("--conversation-page"|"--conversation-delete"|"--backup-delete"|"--schedule-json"|"--data-inventory"|"--backup-list"|"--backup-check"|"--schedule-pause"|"--schedule-resume"|"--data-check"|"--queue-json"|"--policy-json"|"--aliases"|"--aliases-status"|"--plan-preview"|"--plan-add"|"--conversation-summary"|"--task-progress"|"--task-after"|"--task-pause"|"--task-resume"|"--memory-status"|"--data-import-legacy"|"--legacy-history"|"--data-restore-history"|"--conversation"|"--conversation-search"|"--conversation-clear"|"--transcript"|"--response-style"|"--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
+    if matches!(arg.as_deref(),Some("--schedule-edit"|"--task-edit"|"--task-detail"|"--conversation-page"|"--conversation-delete"|"--backup-delete"|"--schedule-json"|"--data-inventory"|"--backup-list"|"--backup-check"|"--schedule-pause"|"--schedule-resume"|"--data-check"|"--queue-json"|"--policy-json"|"--aliases"|"--aliases-status"|"--plan-preview"|"--plan-add"|"--conversation-summary"|"--task-progress"|"--task-after"|"--task-pause"|"--task-resume"|"--memory-status"|"--data-import-legacy"|"--legacy-history"|"--data-restore-history"|"--conversation"|"--conversation-search"|"--conversation-clear"|"--transcript"|"--response-style"|"--queue-events"|"--schedule-list"|"--schedule-add"|"--schedule-remove"|"--queue"|"--task-add"|"--task-cancel"|"--task-retry"|"--policy"|"--policy-set"|"--history"|"--memory"|"--memory-clear"|"--data-prune"|"--data-export"|"--data-backup")){
         return match store::command(&args){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(_)=>{eprintln!("Lệnh dữ liệu/tác vụ thất bại. Kiểm tra tham số, quyền file và docs/REQUIREMENTS.md.");std::process::ExitCode::FAILURE}};
     }
     if matches!(arg.as_deref(),Some("--plugin-check"|"--plugin-set"|"--plugin-remove")){
@@ -172,10 +172,16 @@ async fn main() -> std::process::ExitCode {
         println!("{}", health::status().await);
         return std::process::ExitCode::SUCCESS;
     }
-    let local_only=arg.as_deref()==Some("--local-service")&&args.len()==1;
-    if arg.is_some()&&!local_only{
+    let explicit_local=arg.as_deref()==Some("--local-service")&&args.len()==1;
+    if arg.is_some()&&!explicit_local{
         eprintln!("Lệnh không được hỗ trợ.");return std::process::ExitCode::FAILURE;
     }
+    let local_only=if explicit_local{true}else{
+        match std::env::var("AGENT_V_MODE").as_deref(){
+            Ok("local")=>true,Ok("telegram")|Err(std::env::VarError::NotPresent)=>false,
+            _=>{eprintln!("AGENT_V_MODE phải là local hoặc telegram.");return std::process::ExitCode::FAILURE;}
+        }
+    };
     let _lock=match store::service_lock(){Ok(lock)=>lock,Err(_)=>{eprintln!("Không thể khóa service; kiểm tra instance đang chạy và thư mục dữ liệu.");return std::process::ExitCode::FAILURE;}};
     if local_only{
         let mut terminate=match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()){Ok(s)=>s,Err(_)=>return std::process::ExitCode::FAILURE};

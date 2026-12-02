@@ -15,7 +15,8 @@ with tempfile.TemporaryDirectory() as home:
         assert (p.returncode == 0) == success, (args, p.returncode, p.stderr)
         return p.stdout
     run("--task-add", "RAM", "0", "5", "2")
-    proc = subprocess.Popen([binary, "--local-service"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env["AGENT_V_MODE"] = "local"
+    proc = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         db_path = Path(home) / ".local/state/agent-v/agent-v.sqlite3"
         deadline = time.monotonic() + 15

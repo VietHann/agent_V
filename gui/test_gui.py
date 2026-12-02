@@ -28,6 +28,16 @@ class LocalDiagnosticsTests(unittest.TestCase):
             self.assertEqual(p.stat().st_mode & 0o777, 0o600)
             self.assertEqual(p.parent.stat().st_mode & 0o777, 0o700)
             self.assertIn("fixture", p.read_text())
+    def test_mode_legacy_and_roundtrip(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(gui, "CONFIG", Path(home) / "config" / "telegram.env"):
+            values, _ = gui.load_config()
+            self.assertEqual(values["AGENT_V_MODE"], "telegram")
+            values["AGENT_V_MODE"] = "local"
+            gui.save_config(values)
+            self.assertEqual(gui.load_config()[0]["AGENT_V_MODE"], "local")
+            values["AGENT_V_MODE"] = "unknown"
+            with self.assertRaises(ValueError):
+                gui.save_config(values)
     def test_ui_preferences_roundtrip(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
             self.assertEqual(gui.load_ui_preferences(), {})

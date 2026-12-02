@@ -15,6 +15,8 @@ CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state,due,priority);
 CREATE TABLE IF NOT EXISTS job_control(id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, paused INTEGER NOT NULL DEFAULT 0, parent TEXT, progress INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS imported_history(id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY, plan TEXT NOT NULL, interval_seconds INTEGER NOT NULL, next_due INTEGER NOT NULL, priority INTEGER NOT NULL, max_attempts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS schedule_jobs(job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS schedule_jobs_schedule ON schedule_jobs(schedule_id);
 CREATE TABLE IF NOT EXISTS paused_schedules(id TEXT PRIMARY KEY REFERENCES schedules(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS policy(tool TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -126,6 +128,27 @@ fn add_schedule(db:&mut Connection,plan:&str,interval:i64,priority:i64,attempts:
  tx.execute("INSERT INTO schedules VALUES(?1,?2,?3,?4,?5,?6)",params![id,encode(&items),interval,now()+interval,priority,attempts])?;
  tx.commit()?;Ok(id)
 }
+fn edit_schedule(db:&mut Connection,id:&str,plan:&str,interval:i64,priority:i64,attempts:i64)->Result<()>{
+ let items=engine::plan(plan);
+ if items.is_empty()||items.contains(&Intent::Help)||!(60..=2592000).contains(&interval)||!(0..=9).contains(&priority)||!(1..=3).contains(&attempts){return Err("Lịch không hợp lệ".into());}
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ if !allowed(&tx,&items)?{return Err("Tool bị tắt".into());}
+ if tx.execute("UPDATE schedules SET plan=?1,interval_seconds=?2,priority=?3,max_attempts=?4,next_due=?5 WHERE id=?6",params![encode(&items),interval,priority,attempts,now()+interval,id])?!=1{return Err("Không tìm thấy lịch".into());}
+ tx.commit()?;Ok(())
+}
+fn edit_pending(db:&mut Connection,id:&str,delay:i64,priority:i64)->Result<()>{
+ if !(0..=2592000).contains(&delay)||!(0..=9).contains(&priority){return Err("Delay hoặc priority không hợp lệ".into());}
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ let plan:String=tx.query_row("SELECT plan FROM jobs WHERE id=?1 AND state='QUEUED'",[id],|r|r.get(0))?;
+ if !allowed(&tx,&engine::plan(&plan))?{return Err("Tool bị tắt".into());}
+ let t=now();
+ tx.execute("UPDATE jobs SET due=?1,priority=?2,updated=?3 WHERE id=?4 AND state='QUEUED'",params![t+delay,priority,t,id])?;
+ tx.commit()?;Ok(())
+}
+fn job_detail(db:&Connection,id:&str)->Result<String>{
+ let row=db.query_row("SELECT j.id,j.plan,j.state,j.priority,j.due,j.created,j.updated,j.attempts,j.max_attempts,j.result,coalesce(c.paused,0),coalesce(c.progress,CASE WHEN j.state='DONE' THEN 100 ELSE 0 END),c.parent FROM jobs j LEFT JOIN job_control c ON c.id=j.id WHERE j.id=?1",[id],|r|Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"plan":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,"priority":r.get::<_,i64>(3)?,"due":r.get::<_,i64>(4)?,"created":r.get::<_,i64>(5)?,"updated":r.get::<_,i64>(6)?,"attempts":r.get::<_,i64>(7)?,"max_attempts":r.get::<_,i64>(8)?,"result":r.get::<_,String>(9)?,"paused":r.get::<_,i64>(10)?==1,"progress":r.get::<_,i64>(11)?,"parent":r.get::<_,Option<String>>(12)?})))?;
+ Ok(serde_json::to_string_pretty(&row)?)
+}
 fn schedule_pause(db:&mut Connection,id:&str,pause:bool)->Result<()>{
  let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let interval:i64=tx.query_row("SELECT interval_seconds FROM schedules WHERE id=?1",[id],|r|r.get(0))?;
@@ -141,9 +164,11 @@ fn tick_schedules(db:&mut Connection,t:i64)->Result<()>{
  for schedule in due.into_iter().filter(|s|!s.paused&&s.next_due<=t){
   let items=engine::plan(&schedule.plan);
   let count:i64=tx.query_row("SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')",[],|r|r.get(0))?;
-  if count<100 && !items.contains(&Intent::Help) && allowed(&tx,&items)?{
+  let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM schedule_jobs sj JOIN jobs j ON j.id=sj.job_id WHERE sj.schedule_id=?1 AND j.state IN ('QUEUED','RUNNING'))",[&schedule.id],|r|r.get(0))?;
+  if count<100 && !pending && !items.contains(&Intent::Help) && allowed(&tx,&items)?{
    let id=uuid::Uuid::new_v4().to_string();
    tx.execute("INSERT INTO jobs(id,plan,priority,due,created,updated,state,max_attempts) VALUES(?1,?2,?3,?4,?4,?4,'QUEUED',?5)",params![id,encode(&items),schedule.priority,t,schedule.max_attempts])?;
+   tx.execute("INSERT INTO schedule_jobs VALUES(?1,?2)",params![id,schedule.id])?;
   }
   // Coalesce missed intervals after sleep; never create a backlog.
   tx.execute("UPDATE schedules SET next_due=?1 WHERE id=?2",params![t+schedule.interval_seconds.clamp(60,2592000),schedule.id])?;
@@ -475,6 +500,9 @@ pub fn command(args:&[String])->Result<String>{
   ["--schedule-json"]=>Ok(serde_json::to_string(&schedules(&db)?)?),
   ["--schedule-list"]=>{let rows=schedules(&db)?;Ok(if rows.is_empty(){"Chưa có lịch định kỳ".into()}else{rows.into_iter().map(|s|format!("{} | {} | mỗi {} giây | next {} | ưu tiên {} | {}",s.id,s.plan,s.interval_seconds,s.next_due,s.priority,if s.paused{"PAUSED"}else{"ACTIVE"})).collect::<Vec<_>>().join("\n")})}
   ["--schedule-add",plan,interval,priority,attempts]=>Ok(format!("Đã tạo lịch: {}",add_schedule(&mut db,plan,interval.parse()?,priority.parse()?,attempts.parse()?)?)),
+  ["--schedule-edit",id,plan,interval,priority,attempts]=>{edit_schedule(&mut db,id,plan,interval.parse()?,priority.parse()?,attempts.parse()?)?;Ok("Đã chỉnh lịch; giữ trạng thái tạm dừng và không sửa tác vụ đã tạo.".into())}
+  ["--task-edit",id,delay,priority]=>{edit_pending(&mut db,id,delay.parse()?,priority.parse()?)?;Ok("Đã cập nhật thời gian và ưu tiên tác vụ đang chờ.".into())}
+  ["--task-detail",id]=>job_detail(&db,id),
   ["--schedule-pause",id]=>{schedule_pause(&mut db,id,true)?;Ok("Đã tạm dừng lịch; tác vụ đã tạo không thay đổi.".into())}
   ["--schedule-resume",id]=>{schedule_pause(&mut db,id,false)?;Ok("Đã tiếp tục lịch, không chạy bù.".into())}
   ["--schedule-remove",id]=>{if db.execute("DELETE FROM schedules WHERE id=?1",[id])?!=1{return Err("Không tìm thấy lịch".into());}Ok("Đã dừng lịch tương lai; tác vụ đã tạo vẫn nằm trong queue.".into())}
@@ -647,6 +675,23 @@ mod tests{
   assert_eq!(a.as_array().unwrap().len(),20);
   assert_eq!(b.as_array().unwrap().len(),5);
   assert!(b.as_array().unwrap().iter().all(|r|r["id"].as_i64().unwrap()<before));
+ }
+ #[test]fn schedule_does_not_duplicate_pending_jobs(){
+  let mut c=db();let id=add_schedule(&mut c,"RAM",60,5,2).unwrap();let t=now()+61;
+  tick_schedules(&mut c,t).unwrap();tick_schedules(&mut c,t+61).unwrap();
+  assert_eq!(jobs(&c,20).unwrap().len(),1);
+  schedule_pause(&mut c,&id,true).unwrap();
+  edit_schedule(&mut c,&id,"CPU",120,8,3).unwrap();
+  let schedules=schedules(&c).unwrap();assert!(schedules[0].paused);assert_eq!(schedules[0].plan,"CPU");assert_eq!(schedules[0].priority,8);
+  assert!(edit_schedule(&mut c,&id,"EXEC",120,8,3).is_err());
+ }
+ #[test]fn pending_job_edit_and_detail(){
+  let mut c=db();let id=enqueue(&mut c,"CPU",0,5,2).unwrap();
+  edit_pending(&mut c,&id,360,9).unwrap();
+  assert!(claim(&mut c,now()).unwrap().is_none());
+  let detail:serde_json::Value=serde_json::from_str(&job_detail(&c,&id).unwrap()).unwrap();
+  assert_eq!(detail["priority"],9);assert_eq!(detail["state"],"QUEUED");
+  cancel(&c,&id).unwrap();assert!(edit_pending(&mut c,&id,0,5).is_err());
  }
  #[test]fn delayed_jobs_not_claimed(){
   let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());

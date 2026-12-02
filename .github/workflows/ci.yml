@@ -90,6 +90,7 @@ jobs:
           target/debug/agent-v --data-backup
           target/debug/agent-v --data-export
           target/debug/agent-v --data-inventory
+          target/debug/agent-v --schedule-json
           target/debug/agent-v --backup-list
           backup="$(find "$HOME/.local/state/agent-v" -maxdepth 1 -name 'backup-*.sqlite3' -printf '%f\n' | head -n 1)"
           test -n "$backup"

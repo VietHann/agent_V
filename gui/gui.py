@@ -17,12 +17,14 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Gio
 
 CONFIG = Path.home() / ".config/agent-v/telegram.env"
-KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_ID", "AGENT_V_GPT", "AGENT_V_GPT_MODEL")
+KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_ID", "AGENT_V_GPT", "AGENT_V_GPT_MODEL", "AGENT_V_MODE")
 AGENT = "/usr/bin/agent-v"
 SYSTEMCTL = "/usr/bin/systemctl"
 
 
 def validate(values):
+    if values["AGENT_V_MODE"] not in ("local", "telegram"):
+        raise ValueError("Chế độ service không hợp lệ.")
     token = values["TELEGRAM_BOT_TOKEN"]
     owner = values["TELEGRAM_OWNER_ID"]
     model = values["AGENT_V_GPT_MODEL"]
@@ -41,6 +43,7 @@ def validate(values):
 def load_config():
     values = dict.fromkeys(KEYS, "")
     values["AGENT_V_GPT"] = "0"
+    values["AGENT_V_MODE"] = "telegram"
     lines = []
     if CONFIG.exists() or CONFIG.is_symlink():
         st = CONFIG.lstat()
@@ -244,11 +247,20 @@ class Dashboard(Gtk.Window):
         self.service = Gtk.Label(label="Chưa kiểm tra service", xalign=0)
         overview.pack_start(self.service, False, False, 0)
         self.button(overview, "Kiểm tra trạng thái service", self.refresh_service)
+        self.mode = Gtk.ComboBoxText()
+        self.mode.append("telegram", "Telegram + giám sát cục bộ")
+        self.mode.append("local", "Chỉ giám sát cục bộ")
+        self.mode.set_active_id("telegram")
+        overview.pack_start(self.mode, False, False, 0)
+        self.label(overview, "Chọn chế độ rồi Lưu và áp dụng hoặc Khởi động. Chế độ local không kết nối Telegram.")
+        self.button(overview, "Lưu và áp dụng chế độ service", self.apply)
+        self.button(overview, "Chạy service (không đổi autostart)", lambda: self.start_service(False))
+        self.button(overview, "Dừng service (giữ autostart)", lambda: self.run([SYSTEMCTL, "--user", "stop", "agent-v.service"], done=self.refresh_service))
         self.button(overview, "Bật tự khởi động và chạy", self.start_service)
         self.button(overview, "Dừng và tắt tự khởi động", lambda: self.run([SYSTEMCTL, "--user", "disable", "--now", "agent-v.service"], done=self.refresh_service))
 
         welcome = self.page(stack, "welcome", "Thiết lập")
-        self.label(welcome, "1. Telegram: nhập token bot riêng và User ID, sau đó lưu.")
+        self.label(welcome, "1. Có thể chọn chế độ chỉ giám sát cục bộ ở Tổng quan, hoặc nhập token và User ID cho Telegram.")
         self.button(welcome, "Mở cấu hình Telegram", lambda: stack.set_visible_child_name("telegram"))
         self.label(welcome, "2. GPT là tùy chọn. Dừng service trước khi đăng nhập và chọn model.")
         self.button(welcome, "Mở AI Models", lambda: stack.set_visible_child_name("ai"))
@@ -424,6 +436,8 @@ class Dashboard(Gtk.Window):
         self.button(tasks, "Xem hàng đợi và kết quả", lambda: self.run([AGENT, "--queue"], output=self.task_result))
         self.task_id = Gtk.Entry(placeholder_text="ID đầy đủ của tác vụ")
         tasks.pack_start(self.task_id, False, False, 0)
+        self.button(tasks, "Chi tiết tác vụ theo ID", lambda: self.run([AGENT, "--task-detail", self.task_id.get_text().strip()], output=self.task_result))
+        self.button(tasks, "Chỉnh delay và ưu tiên tác vụ chờ", lambda: self.run([AGENT, "--task-edit", self.task_id.get_text().strip(), str(self.queue_delay.get_value_as_int()), str(self.queue_priority.get_value_as_int())], output=self.task_result))
         self.button(tasks, "Xem tiến độ theo ID", lambda: self.run([AGENT, "--task-progress", self.task_id.get_text().strip()], output=self.task_result))
         self.button(tasks, "Tạm dừng tác vụ đang chờ", lambda: self.run([AGENT, "--task-pause", self.task_id.get_text().strip()], output=self.task_result))
         self.button(tasks, "Tiếp tục tác vụ", lambda: self.run([AGENT, "--task-resume", self.task_id.get_text().strip()], output=self.task_result))
@@ -442,6 +456,7 @@ class Dashboard(Gtk.Window):
         self.schedule_select.connect("changed", self.select_task_id)
         self.button(tasks, "Chọn lịch theo danh sách", lambda: self.load_selector("--schedule-json", self.schedule_select, "schedule"))
         self.button(tasks, "Danh sách lịch định kỳ", lambda: self.run([AGENT, "--schedule-list"], output=self.task_result))
+        self.button(tasks, "Chỉnh lịch theo tool, khoảng thời gian và ưu tiên đã chọn", lambda: self.run([AGENT, "--schedule-edit", self.task_id.get_text().strip(), self.queue_plan.get_active_text(), str(self.schedule_interval.get_value_as_int()), str(self.queue_priority.get_value_as_int()), "2"], output=self.task_result))
         self.button(tasks, "Tạm dừng lịch theo ID", lambda: self.run([AGENT, "--schedule-pause", self.task_id.get_text().strip()], output=self.task_result))
         self.button(tasks, "Tiếp tục lịch theo ID", lambda: self.run([AGENT, "--schedule-resume", self.task_id.get_text().strip()], output=self.task_result))
         self.button(tasks, "Dừng lịch theo ID ở trên", lambda: self.run([AGENT, "--schedule-remove", self.task_id.get_text().strip()], output=self.task_result))
@@ -623,11 +638,12 @@ class Dashboard(Gtk.Window):
 
         try:
             values, _ = load_config()
+            self.mode.set_active_id(values["AGENT_V_MODE"])
             self.token.set_text(values["TELEGRAM_BOT_TOKEN"])
             self.owner.set_text(values["TELEGRAM_OWNER_ID"])
             self.gpt_enabled.set_active(values["AGENT_V_GPT"] == "1")
             self.model_entry.set_text(values["AGENT_V_GPT_MODEL"])
-            if not values["TELEGRAM_BOT_TOKEN"] or not values["TELEGRAM_OWNER_ID"]:
+            if values["AGENT_V_MODE"] == "telegram" and (not values["TELEGRAM_BOT_TOKEN"] or not values["TELEGRAM_OWNER_ID"]):
                 stack.set_visible_child_name("welcome")
         except (OSError, ValueError):
             self.config_ok = False
@@ -1367,6 +1383,7 @@ class Dashboard(Gtk.Window):
             "TELEGRAM_OWNER_ID": self.owner.get_text().strip(),
             "AGENT_V_GPT": "1" if self.gpt_enabled.get_active() else "0",
             "AGENT_V_GPT_MODEL": self.model_entry.get_text().strip(),
+            "AGENT_V_MODE": self.mode.get_active_id(),
         }
 
     def save(self):
@@ -1380,15 +1397,19 @@ class Dashboard(Gtk.Window):
             self.notice.set_text(str(exc) if isinstance(exc, ValueError) else "Không lưu được cấu hình.")
             return False
 
-    def start_service(self):
-        if not self.token.get_text().strip() or not self.owner.get_text().strip():
-            self.notice.set_text("Hãy nhập token và User ID tại Telegram trước.")
-            return
-        if self.save():
-            self.run([SYSTEMCTL, "--user", "enable", "--now", "agent-v.service"], done=self.refresh_service)
+    def valid_service_config(self):
+        if self.mode.get_active_id() == "telegram" and (not self.token.get_text().strip() or not self.owner.get_text().strip()):
+            self.notice.set_text("Hãy nhập token và User ID hoặc chọn chế độ cục bộ.")
+            return False
+        return True
+
+    def start_service(self, autostart=True):
+        if self.valid_service_config() and self.save():
+            args = ["enable", "--now"] if autostart else ["start"]
+            self.run([SYSTEMCTL, "--user"] + args + ["agent-v.service"], done=self.refresh_service)
 
     def apply(self):
-        if self.save():
+        if self.valid_service_config() and self.save():
             self.run([SYSTEMCTL, "--user", "try-restart", "agent-v.service"], done=self.refresh_service)
 
     def refresh_service(self):
