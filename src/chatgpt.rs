@@ -310,7 +310,7 @@ async fn infer(http: &Client,p: &Profile,model: &str,text: &str) -> Result<Vec<I
     let s=std::str::from_utf8(&bytes).map_err(|_|"GPT stream không phải UTF-8.")?;
     Ok(crate::engine::plan(&parse_sse(s)?))
 }
-pub async fn classify(text: &str) -> Result<Intent> {
+pub async fn classify(text: &str) -> Result<Vec<Intent>> {
     let model=std::env::var("AGENT_V_GPT_MODEL").map_err(|_|"Chưa chọn model GPT.")?;
     let http=client()?; let p=ready(&http,&directory()?).await?;
     infer(&http,&p,&model,text).await
