@@ -1334,6 +1334,9 @@ class Dashboard(Gtk.Window):
         if fresh:
             self.cached_history = history
             self.cached_history_at = time.monotonic()
+        elif history is None:
+            self.cached_history = None
+            self.cached_history_at = 0.0
         if sample is None:
             self.live_metrics.set_text("Không đọc được mẫu realtime.")
             if history is None:

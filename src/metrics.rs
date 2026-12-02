@@ -91,8 +91,12 @@ fn rule(db:&Connection,kind:&str,default:f64)->rusqlite::Result<(f64,bool)>{
 fn transition(value:f64,active:bool,trigger:f64,reset:f64,low:bool)->bool{
  if low {if active{value<reset}else{value<=trigger}}else if active{value>reset}else{value>=trigger}
 }
+#[cfg(test)]
 fn record(db:&mut Connection,s:&Sample)->rusqlite::Result<()>{
- init(db)?;let tx=db.transaction()?;
+ init(db)?;record_initialized(db,s)
+}
+fn record_initialized(db:&mut Connection,s:&Sample)->rusqlite::Result<()>{
+ let tx=db.transaction()?;
  tx.execute("INSERT OR REPLACE INTO resource_samples VALUES(?1,?2,?3,?4,?5,?6,?7)",params![s.at,s.cpu,s.ram,s.disk,s.gpu,s.temp,s.battery])?;
  for ((kind,default,default_reset,low),value) in RULES.into_iter().zip([s.temp,s.ram,s.disk,s.battery]){
   let (trigger,enabled)=rule(&tx,kind,default)?;
@@ -161,10 +165,18 @@ pub fn command(args:&[String])->Result<String,Box<dyn std::error::Error>>{
  }
 }
 pub async fn worker(){
+ let mut connection=None;
+ let mut interval=tokio::time::interval(Duration::from_secs(60));
+ interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
  loop{
+  interval.tick().await;
   let s=sample().await;
-  if let Ok(mut db)=crate::store::open(){if record(&mut db,&s).is_err(){eprintln!("Không lưu được mẫu tài nguyên.");}}
-  tokio::time::sleep(Duration::from_secs(60)).await;
+  let result=(||->Result<(),Box<dyn std::error::Error>>{
+   if connection.is_none(){let db=crate::store::open()?;init(&db)?;connection=Some(db);}
+   record_initialized(connection.as_mut().ok_or("Không có kết nối SQLite")?,&s)?;
+   Ok(())
+  })();
+  if result.is_err(){connection=None;eprintln!("Không lưu được mẫu tài nguyên.");}
  }
 }
 #[cfg(test)]mod tests{

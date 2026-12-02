@@ -29,6 +29,18 @@ with tempfile.TemporaryDirectory() as home:
             time.sleep(0.2)
         else:
             raise AssertionError("Local RAM job did not complete")
+        # A second enqueue must be observed by the same running service connection.
+        run("--task-add", "RAM", "0", "5", "2")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            assert proc.poll() is None
+            with sqlite3.connect(db_path, timeout=2) as db:
+                done = db.execute("SELECT count(*) FROM jobs WHERE state='DONE'").fetchone()[0]
+            if done == 2:
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionError("Reused connection did not observe new job")
         run("--local-service", success=False)
         run("--unknown-argument", success=False)
         print("Local service fixture: OK")

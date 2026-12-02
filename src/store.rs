@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS jobs(
  attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
  result TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state,due,priority);
+CREATE INDEX IF NOT EXISTS jobs_retention ON jobs(state,updated);
+CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created DESC);
 CREATE TABLE IF NOT EXISTS job_control(id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, paused INTEGER NOT NULL DEFAULT 0, parent TEXT, progress INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS imported_history(id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY, plan TEXT NOT NULL, interval_seconds INTEGER NOT NULL, next_due INTEGER NOT NULL, priority INTEGER NOT NULL, max_attempts INTEGER NOT NULL);
@@ -22,6 +24,11 @@ CREATE TABLE IF NOT EXISTS policy(tool TEXT PRIMARY KEY, enabled INTEGER NOT NUL
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, plan TEXT NOT NULL, delivered INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS conversation(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, request TEXT NOT NULL, reply TEXT NOT NULL, plan TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS job_control_parent ON job_control(parent);
+CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_due);
+CREATE INDEX IF NOT EXISTS imported_history_at ON imported_history(at);
+CREATE INDEX IF NOT EXISTS observations_at ON observations(at);
+CREATE INDEX IF NOT EXISTS conversation_at ON conversation(at);
 INSERT OR IGNORE INTO settings VALUES('retention_days',30),('memory_enabled',1),('transcript_enabled',0),('detailed_response',0),('aliases_enabled',1);
 "#;
 fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64}
@@ -30,7 +37,7 @@ fn private_dir()->Result<PathBuf>{
  let dir=Path::new(&home).join(".local/state/agent-v");
  fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
  let m=fs::symlink_metadata(&dir)?;
- if !m.is_dir() || m.permissions().mode()&0o077!=0{return Err("Thư mục dữ liệu phải có quyền 0700".into());}
+ if !m.is_dir() || m.permissions().mode()&0o077!=0 || m.uid()!=unsafe{libc::geteuid()}{return Err("Thư mục dữ liệu phải có quyền 0700".into());}
  Ok(dir)
 }
 fn private_file(path:&Path)->Result<()>{
@@ -38,7 +45,7 @@ fn private_file(path:&Path)->Result<()>{
   Ok(_)=>{},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into()),
  }
  let m=fs::symlink_metadata(path)?;
- if !m.is_file()||m.permissions().mode()&0o077!=0{return Err("File dữ liệu phải là file thường, quyền 0600".into());}
+ if !m.is_file()||m.permissions().mode()&0o077!=0||m.uid()!=unsafe{libc::geteuid()}{return Err("File dữ liệu phải là file thường, quyền 0600".into());}
  Ok(())
 }
 pub fn service_lock()->Result<fs::File>{
@@ -158,7 +165,11 @@ fn schedule_pause(db:&mut Connection,id:&str,pause:bool)->Result<()>{
  }
  tx.commit()?;Ok(())
 }
+fn schedules_ready(db:&Connection,t:i64)->Result<bool>{
+ Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM schedules s LEFT JOIN paused_schedules p ON p.id=s.id WHERE s.next_due<=?1 AND p.id IS NULL)",[t],|r|r.get(0))?)
+}
 fn tick_schedules(db:&mut Connection,t:i64)->Result<()>{
+ if !schedules_ready(db,t)?{return Ok(());}
  let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let due=schedules(&tx)?;
  for schedule in due.into_iter().filter(|s|!s.paused&&s.next_due<=t){
@@ -217,15 +228,20 @@ fn pause(db:&mut Connection,id:&str,paused:bool)->Result<()>{
 }
 fn recover_jobs(db:&Connection,t:i64)->Result<usize>{
  let count=db.execute("UPDATE jobs SET state=CASE WHEN attempts<max_attempts THEN 'QUEUED' ELSE 'FAILED' END, updated=?1, result='Tác vụ gián đoạn' WHERE state='RUNNING' AND updated<?2",params![t,t-60])?;
- db.execute("UPDATE job_control SET progress=0 WHERE id IN (SELECT id FROM jobs WHERE state='QUEUED')",[])?;
+ if count>0{db.execute("UPDATE job_control SET progress=0 WHERE progress!=0 AND id IN (SELECT id FROM jobs WHERE state='QUEUED')",[])?;}
  Ok(count)
 }
 fn cascade_cancel(db:&Connection,t:i64)->Result<()>{
  db.execute("WITH RECURSIVE blocked(id) AS (SELECT id FROM jobs WHERE state IN ('FAILED','CANCELLED') UNION SELECT c.id FROM job_control c JOIN blocked b ON c.parent=b.id JOIN jobs j ON j.id=c.id WHERE j.state='QUEUED') UPDATE jobs SET state='CANCELLED',updated=?1,result='Tác vụ cha không thành công' WHERE state='QUEUED' AND id IN (SELECT id FROM blocked)",[t])?;
- db.execute("UPDATE job_control SET parent=NULL WHERE id IN (SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED'))",[])?;
+ db.execute("UPDATE job_control SET parent=NULL WHERE parent IS NOT NULL AND id IN (SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED'))",[])?;
  Ok(())
 }
+fn queue_ready(db:&Connection,t:i64)->Result<bool>{
+ let ready=db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE state='RUNNING' AND updated<?1) OR EXISTS(SELECT 1 FROM jobs j LEFT JOIN job_control c ON c.id=j.id LEFT JOIN jobs p ON p.id=c.parent WHERE j.state='QUEUED' AND (p.state IN ('FAILED','CANCELLED') OR (j.due<=?2 AND coalesce(c.paused,0)=0 AND (c.parent IS NULL OR p.state='DONE'))))",params![t-60,t],|r|r.get(0))?;
+ Ok(ready)
+}
 fn claim(db:&mut Connection,t:i64)->Result<Option<Job>>{
+ if !queue_ready(db,t)?{return Ok(None);}
  let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
  // An expired lease can be recovered only for the same bounded read-only plan.
  recover_jobs(&tx,t)?;
@@ -272,6 +288,7 @@ async fn run_job(j:Job){
     let progress=((index+1)*100/items.len()) as i64;
     let _=db.execute("UPDATE job_control SET progress=?1 WHERE id=?2 AND EXISTS(SELECT 1 FROM jobs WHERE id=?2 AND state='RUNNING' AND attempts=?3)",params![progress,j.id,j.attempts]);
    }
+   if !allowed(&db,&items).unwrap_or(false){return Some((false,"Quyền tool đã thay đổi; kết quả không được lưu.".into(),false));}
    let ok=!results.is_empty()&&results.iter().all(|r|r.quality!=engine::Quality::Unavailable);
    Some((ok,engine::format_results(&results,false),true))
   };
@@ -283,22 +300,34 @@ async fn run_job(j:Job){
  };
  if result.is_err(){eprintln!("Không cập nhật được tác vụ SQLite.");}
 }
+fn batch_ready(db:&mut Connection,last_prune:&mut Option<std::time::Instant>)->Result<Vec<Job>>{
+ if last_prune.is_none_or(|last|last.elapsed()>=Duration::from_secs(3600)){
+  let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  prune(&tx)?;tx.commit()?;*last_prune=Some(std::time::Instant::now());
+ }
+ let t=now();
+ tick_schedules(db,t)?;
+ let mut jobs=Vec::new();
+ for _ in 0..2{if let Some(j)=claim(db,t)?{jobs.push(j);}else{break;}}
+ Ok(jobs)
+}
 pub async fn worker(){
- let mut last_prune=0;
+ let mut last_prune=None;
+ let mut connection=None;
+ let mut delay=3u64;
  loop{
   let batch=(||->Result<Vec<Job>>{
-   let mut db=open()?;
-   if now()-last_prune>=3600{prune(&db)?;last_prune=now();}
-   tick_schedules(&mut db,now())?;
-   let mut jobs=Vec::new();
-   for _ in 0..2{if let Some(j)=claim(&mut db,now())?{jobs.push(j);}else{break;}}
-   Ok(jobs)
+   if connection.is_none(){connection=Some(open()?);}
+   batch_ready(connection.as_mut().ok_or("Không có kết nối SQLite")?,&mut last_prune)
   })();
   match batch{
-   Ok(mut jobs)=>{if let Some(a)=jobs.pop(){if let Some(b)=jobs.pop(){tokio::join!(run_job(a),run_job(b));}else{run_job(a).await;}}}
-   Err(_)=>eprintln!("Không đọc được hàng đợi SQLite."),
+   Ok(mut jobs)=>{
+    delay=3;
+    if let Some(a)=jobs.pop(){if let Some(b)=jobs.pop(){tokio::join!(run_job(a),run_job(b));}else{run_job(a).await;}}
+   }
+   Err(_)=>{connection=None;eprintln!("Không đọc được hàng đợi SQLite.");delay=(delay*2).min(30);}
   }
-  tokio::time::sleep(Duration::from_secs(3)).await;
+  tokio::time::sleep(Duration::from_secs(delay)).await;
  }
 }
 pub fn detailed_response()->bool{open().and_then(|db|setting(&db,"detailed_response")).unwrap_or(0)==1}
@@ -565,6 +594,19 @@ pub fn command(args:&[String])->Result<String>{
 mod tests{
  use super::*;
  fn db()->Connection{let c=Connection::open_in_memory().unwrap();c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();c.execute_batch(SCHEMA).unwrap();c}
+ #[test]fn idle_poll_is_read_only_and_delayed_tasks_remain_pending(){
+  let mut c=db();
+  assert!(!queue_ready(&c,now()).unwrap());assert!(!schedules_ready(&c,now()).unwrap());
+  let id=enqueue(&mut c,"RAM",600,5,2).unwrap();
+  let schedule=add_schedule(&mut c,"RAM",60,5,2).unwrap();
+  let t=now();
+  let changes=c.total_changes();
+  tick_schedules(&mut c,t).unwrap();assert!(claim(&mut c,t).unwrap().is_none());
+  assert_eq!(c.total_changes(),changes);
+  assert!(schedules_ready(&c,t+61).unwrap());
+  schedule_pause(&mut c,&schedule,true).unwrap();assert!(!schedules_ready(&c,t+61).unwrap());
+  assert!(queue_ready(&c,t+601).unwrap());assert_eq!(claim(&mut c,t+601).unwrap().unwrap().id,id);
+ }
  #[test]fn queue_order_cancel_and_retry(){
   let mut c=db();let a=enqueue(&mut c,"CPU",0,1,2).unwrap();let b=enqueue(&mut c,"RAM",0,9,2).unwrap();
   let j=claim(&mut c,now()).unwrap().unwrap();assert_eq!(j.id,b);complete(&c,&j,false,"timeout",true).unwrap();
