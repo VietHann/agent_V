@@ -120,6 +120,10 @@ async fn main() -> std::process::ExitCode {
     if arg.as_deref()==Some("--tasks"){
         return match tasks::list(){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
     }
+    if arg.as_deref() == Some("--about") {
+        println!("Agent V {}\nCommit: {}\nKênh: {}\nUbuntu amd64 · Rust Core + GTK3\nPhạm vi: giám sát hệ thống và quản lý ứng dụng cục bộ\nPhát hành: https://github.com/VietHann/agent_V/releases\nMã nguồn: https://github.com/VietHann/agent_V", env!("CARGO_PKG_VERSION"), env!("AGENT_V_BUILD_SHA"), env!("AGENT_V_BUILD_CHANNEL"));
+        return std::process::ExitCode::SUCCESS;
+    }
     if arg.as_deref() == Some("--version") {
         println!("agent-v {}", env!("CARGO_PKG_VERSION"));
         return std::process::ExitCode::SUCCESS;

@@ -1,9 +1,23 @@
-name: Rust CI
+name: Agent V CI and Release
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a reviewed release (not a normal CI run)'
+        type: boolean
+        default: false
+      version:
+        description: 'Exact version in Cargo.toml, e.g. 1.1.0'
+        type: string
+        required: false
+        default: ''
+      reviewed:
+        description: 'I verified features, acceptance tests, release notes and limitations'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -17,6 +31,28 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Validate release request
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_REVIEWED: ${{ inputs.reviewed }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$RELEASE_REVIEWED" = true
+          python3 scripts/check-release.py "$RELEASE_VERSION"
+          if gh release view "v$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Existing release; never overwrite."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > /tmp/agent-v-releases.json
+          python3 scripts/check-release.py "$RELEASE_VERSION" /tmp/agent-v-releases.json
+          if git ls-remote --exit-code --tags origin "refs/tags/v$RELEASE_VERSION" >/dev/null; then
+            echo "Tag already exists."
+            exit 1
+          else
+            test "$?" -eq 2
+          fi
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt
@@ -37,23 +73,30 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets
       - name: Release build
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed
+        env:
+          AGENT_V_RELEASE_BUILD: '1'
         run: cargo build --release
       - name: Smoke test
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed
         run: |
           timeout 10s target/release/agent-v --status
           sh -n scripts/install.sh
           sh -n scripts/uninstall.sh
           sh -n scripts/package-deb.sh
           target/release/agent-v --version
+          target/release/agent-v --about
+          target/release/agent-v --about | grep -F 'Kênh: Release candidate'
           target/release/agent-v --tools
           target/release/agent-v --integrations
           HOME="$(mktemp -d)" target/release/agent-v --tasks
           HOME="$(mktemp -d)" target/release/agent-v --plugins
       - name: Package
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed
         run: |
           mkdir -p dist/agent-v-linux-x86_64
           install -m755 target/release/agent-v dist/agent-v-linux-x86_64/
-          cp README.md dist/agent-v-linux-x86_64/
+          cp README.md CHANGELOG.md dist/agent-v-linux-x86_64/
           cp Cargo.lock dist/agent-v-linux-x86_64/
           cp -r config systemd scripts docs dist/agent-v-linux-x86_64/
           tar -C dist -czf dist/agent-v-linux-x86_64.tar.gz agent-v-linux-x86_64
@@ -62,7 +105,8 @@ jobs:
           dpkg-deb --contents dist/*.deb
           cd dist
           sha256sum agent-v-linux-x86_64.tar.gz *.deb > SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: agent-v-linux-x86_64
           path: |
@@ -72,7 +116,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed && github.ref == 'refs/heads/main'
     needs: linux
     runs-on: ubuntu-24.04
     permissions:
@@ -85,17 +129,18 @@ jobs:
         with:
           name: agent-v-linux-x86_64
           path: dist
-      - name: Publish tested version
+      - name: Publish reviewed release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -eu
-          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
-          tag="v$version"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release already exists; never overwrite published packages."
-            exit 0
-          fi
+          python3 scripts/check-release.py "$RELEASE_VERSION"
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > /tmp/agent-v-releases.json
+          python3 scripts/check-release.py "$RELEASE_VERSION" /tmp/agent-v-releases.json
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+          tag="v$RELEASE_VERSION"
           (cd dist && sha256sum -c SHA256SUMS)
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Agent V $version" --generate-notes "dist/agent-v_${version}_amd64.deb" dist/agent-v-linux-x86_64.tar.gz dist/SHA256SUMS
+          test "$(dpkg-deb -f "dist/agent-v_${RELEASE_VERSION}_amd64.deb" Version)" = "$RELEASE_VERSION"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Agent V $RELEASE_VERSION" --notes-file "releases/$RELEASE_VERSION.md" --draft "dist/agent-v_${RELEASE_VERSION}_amd64.deb" dist/agent-v-linux-x86_64.tar.gz dist/SHA256SUMS
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

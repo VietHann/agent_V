@@ -11,6 +11,12 @@ Trợ lý Telegram cá nhân cho Ubuntu, ưu tiên Rust nhẹ, tiếng Việt v�
 - Systemd user service tự khởi động sau đăng nhập khi được bật, tự phục hồi lỗi và mất mạng.
 - Unit tests cho phân loại, xác thực và bộ đếm Linux.
 
+## Phát hành và thông tin phiên bản
+
+- [Changelog](CHANGELOG.md) · [Chính sách phát hành](docs/RELEASE_POLICY.md) · [Releases](https://github.com/VietHann/agent_V/releases).
+- `agent-v --about` và GUI Giới thiệu hiển thị thông tin build; GitHub Releases là nguồn phiên bản đã công bố.
+- Commit thông thường không tăng version và không tự tạo release. Chỉ công bố sau khi duyệt tính năng, kiểm thử và release notes.
+
 ## Cài đặt
 
 Có thể tải bản dựng x86_64 từ [GitHub Actions](https://github.com/VietHann/agent_V/actions) sau khi CI thành công. Giải nén ZIP artifact, kiểm tra checksum, giải nén tar.gz rồi vào thư mục `agent-v-linux-x86_64` và chạy `sh scripts/install.sh --prebuilt`. Xem [CI.md](docs/CI.md).
@@ -95,7 +101,7 @@ agent-v --check-update
 agent-v --update
 ```
 
-Chỉ chạy tại terminal trên laptop. Kiểm tra GitHub Releases, so sánh version, hỏi xác nhận, tải .deb, kiểm tra SHA256 digest do GitHub cung cấp và metadata Debian, rồi gọi apt để cài. Không tự chạy cập nhật qua Telegram, không bỏ qua xác nhận hoặc sudo tự động. Phiên GPT và cấu hình user được giữ nguyên. SHA256 từ cùng nguồn GitHub không thay thế chữ ký độc lập; chỉ cài bản phát hành từ repository tin cậy. CI tự phát hành version mới từ main sau khi build/test thành công, không ghi đè release cũ. Cần tăng version Cargo.toml cho mỗi bản mới. Bản cũ hơn v0.2.2 cần cập nhật thủ công một lần.
+Chỉ chạy tại terminal trên laptop. Kiểm tra GitHub Releases, so sánh version, hỏi xác nhận, tải .deb, kiểm tra SHA256 digest do GitHub cung cấp và metadata Debian, rồi gọi apt để cài. Không tự chạy cập nhật qua Telegram, không bỏ qua xác nhận hoặc sudo tự động. Phiên GPT và cấu hình user được giữ nguyên. SHA256 từ cùng nguồn GitHub không thay thế chữ ký độc lập; chỉ cài bản phát hành từ repository tin cậy. CI kiểm thử commit trên main, không tự phát hành. Chỉ tăng version và chạy workflow phát hành thủ công khi phạm vi tính năng đã nghiệm thu. Xem docs/RELEASE_POLICY.md. Bản cũ hơn v0.2.2 cần cập nhật thủ công một lần.
 
 ## GUI v0.3.0
 
@@ -113,6 +119,6 @@ Sau khi cài .deb, mở Agent V từ menu ứng dụng GNOME hoặc chạy `agen
 
 Phiên bản 1.0.0 là bản phát hành phạm vi giám sát, chưa được chứng nhận stable trên laptop thật và không hoàn thành mọi mục tiêu điều khiển từ xa ban đầu. Xem checklist nghiệm thu trong docs/V1.md.
 
-## Tự nhận diện ứng dụng (v1.0.1)
+## Tự nhận diện ứng dụng
 
 `agent-v --integrations` tự quét PATH, ~/.local/bin, ~/.cargo/bin, ~/.npm-global/bin, ~/bin, /usr/local/bin, /usr/bin, /snap/bin và các bản Node trong ~/.nvm/versions/node. Không thực thi binary được phát hiện và không gửi đường dẫn sang Telegram/GPT. GUI tự quét khi mở và có nút quét lại. AGY CLI, AGY Lab và Codex CLI được phân biệt. Phát hiện đường dẫn không có nghĩa đã kết nối API hoặc xác minh version/capability. CLI và GUI vẫn không có adapter gửi prompt từ xa.

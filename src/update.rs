@@ -8,7 +8,7 @@ const REPO: &str = "VietHann/agent_V";
 const MAX_PACKAGE: usize = 64 * 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Deserialize)]
-struct Release { tag_name: String, draft: bool, prerelease: bool, assets: Vec<Asset> }
+struct Release { tag_name: String, draft: bool, prerelease: bool, assets: Vec<Asset>, body: Option<String>, published_at: Option<String> }
 #[derive(Deserialize)]
 struct Asset { name: String, size: usize, digest: Option<String> }
 
@@ -61,6 +61,15 @@ pub async fn run(install: bool) -> Result<()> {
     let expected=asset.digest.as_deref().and_then(digest).ok_or("Release thiếu SHA256 asset digest.")?;
     if asset.size==0 || asset.size>MAX_PACKAGE { return Err("Kích thước gói không hợp lệ."); }
     println!("Có bản cập nhật: {filename}");
+    if let Some(date)=release.published_at.as_deref() {
+        let safe:String=date.chars().filter(|c|c.is_ascii_digit()||matches!(c,'-'|':'|'T'|'Z')).take(32).collect();
+        println!("Phát hành (UTC): {safe}");
+    }
+    if let Some(notes)=release.body.as_deref() {
+        let safe:String=notes.chars().filter(|c|!c.is_control()||*c=='\n').take(2400).collect();
+        println!("\nNội dung phát hành:\n{safe}");
+    }
+    println!("Chi tiết: https://github.com/{REPO}/releases/tag/v{latest}");
     if !install { println!("Chạy agent-v --update để tải và cài tại máy."); return Ok(()); }
     if std::env::consts::ARCH!="x86_64" { return Err("Chỉ hỗ trợ Ubuntu amd64."); }
     let installed=Command::new("/usr/bin/dpkg-query").args(["-W","-f=${Version}","agent-v"]).output().map_err(|_|"Không đọc được trạng thái Debian package.")?;

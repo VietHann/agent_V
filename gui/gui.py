@@ -194,6 +194,17 @@ class Dashboard(Gtk.Window):
         self.label(updates, "Cài bản mới từ Terminal: agent-v --update. Cần xác nhận cục bộ.")
         self.button(updates, "Mở trang Releases", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/releases"]))
 
+        about = self.page(stack, "about", "Giới thiệu")
+        self.about_result = Gtk.Label(label="Agent V — Trợ lý quản lý Ubuntu", xalign=0)
+        self.about_result.set_selectable(True)
+        self.about_result.set_line_wrap(True)
+        about.pack_start(self.about_result, False, False, 0)
+        self.button(about, "Thông tin phiên bản và commit", lambda: self.run([AGENT, "--about"], output=self.about_result))
+        self.label(about, "Bản cập nhật chỉ được công bố khi có release đã duyệt. Build thử nghiệm không phải bản cập nhật.")
+        self.button(about, "Nhật ký thay đổi", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/blob/main/CHANGELOG.md"]))
+        self.button(about, "Báo lỗi", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/issues"]))
+        stack.connect("notify::visible-child-name", self.on_page_changed)
+
         try:
             values, _ = load_config()
             self.token.set_text(values["TELEGRAM_BOT_TOKEN"])
@@ -203,6 +214,10 @@ class Dashboard(Gtk.Window):
         except (OSError, ValueError):
             self.config_ok = False
             self.notice.set_text("Không đọc được cấu hình an toàn. Kiểm tra quyền file và định dạng tại máy.")
+
+    def on_page_changed(self, stack, _param):
+        if stack.get_visible_child_name() == "about" and not self.busy:
+            self.run([AGENT, "--about"], output=self.about_result)
 
     def scan_integrations(self):
         self.discover_apps()
