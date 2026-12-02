@@ -1,0 +1,56 @@
+name: Rust CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Check formatting (report only until source is formatted)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: Test
+        run: cargo test --all-targets
+      - name: Clippy
+        run: cargo clippy --all-targets
+      - name: Release build
+        run: cargo build --release
+      - name: Smoke test
+        run: |
+          timeout 10s target/release/agent-v --status
+          sh -n scripts/install.sh scripts/uninstall.sh
+      - name: Package
+        run: |
+          mkdir -p dist/agent-v-linux-x86_64
+          install -m755 target/release/agent-v dist/agent-v-linux-x86_64/
+          cp README.md dist/agent-v-linux-x86_64/
+          cp Cargo.lock dist/agent-v-linux-x86_64/
+          cp -r config systemd scripts dist/agent-v-linux-x86_64/
+          tar -C dist -czf dist/agent-v-linux-x86_64.tar.gz agent-v-linux-x86_64
+          cd dist
+          sha256sum agent-v-linux-x86_64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: agent-v-linux-x86_64
+          path: |
+            dist/agent-v-linux-x86_64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

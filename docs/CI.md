@@ -1,0 +1,11 @@
+# Continuous integration
+
+Rust CI chạy trên Ubuntu 24.04 khi push main, pull request hoặc workflow_dispatch.
+
+- Test tất cả targets, Clippy, build release, smoke test CLI --status.
+- Kiểm tra định dạng ở chế độ báo cáo cho tới khi chuẩn hóa source.
+- Artifact Linux x86_64 gồm binary, Cargo.lock dùng khi build, config mẫu, unit service và SHA256SUMS.
+- Không cấp token Telegram hoặc ChatGPT cho runner.
+- Không coi kết quả CI là bằng chứng tích hợp Telegram thật hoặc benchmark laptop.
+
+Tải artifact ở https://github.com/VietHann/agent_V/actions, giải nén rồi kiểm tra checksum với sha256sum -c SHA256SUMS. Binary build trên Ubuntu 24.04, không bảo đảm tương thích các distro cũ hơn. Không tự chạy file tải về trước khi xác minh nguồn.
