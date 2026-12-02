@@ -2,7 +2,7 @@
 use crate::{engine,intent::Intent};
 use rusqlite::{params,Connection,OptionalExtension,TransactionBehavior};
 use serde::Serialize;
-use std::{fs,io::Write,os::unix::fs::{DirBuilderExt,OpenOptionsExt,PermissionsExt},path::{Path,PathBuf},time::{Duration,SystemTime,UNIX_EPOCH}};
+use std::{fs,io::Write,os::{fd::AsRawFd,unix::fs::{DirBuilderExt,OpenOptionsExt,PermissionsExt,MetadataExt}},path::{Path,PathBuf},time::{Duration,SystemTime,UNIX_EPOCH}};
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 const SCHEMA:&str=r#"
 CREATE TABLE IF NOT EXISTS jobs(
@@ -38,6 +38,14 @@ fn private_file(path:&Path)->Result<()>{
  let m=fs::symlink_metadata(path)?;
  if !m.is_file()||m.permissions().mode()&0o077!=0{return Err("File dữ liệu phải là file thường, quyền 0600".into());}
  Ok(())
+}
+pub fn service_lock()->Result<fs::File>{
+ let path=private_dir()?.join("service.lock");
+ let file=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path)?;
+ let m=file.metadata()?;
+ if !m.is_file()||m.permissions().mode()&0o077!=0||m.uid()!=unsafe{libc::geteuid()}{return Err("Lock không an toàn".into());}
+ if unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err("Agent V service đã chạy".into());}
+ Ok(file)
 }
 pub(crate) fn open()->Result<Connection>{
  let path=private_dir()?.join("agent-v.sqlite3");private_file(&path)?;
@@ -182,12 +190,21 @@ fn pause(db:&mut Connection,id:&str,paused:bool)->Result<()>{
  tx.execute("INSERT INTO job_control(id,paused) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET paused=excluded.paused",params![id,paused as i64])?;
  tx.commit()?;Ok(())
 }
+fn recover_jobs(db:&Connection,t:i64)->Result<usize>{
+ let count=db.execute("UPDATE jobs SET state=CASE WHEN attempts<max_attempts THEN 'QUEUED' ELSE 'FAILED' END, updated=?1, result='Tác vụ gián đoạn' WHERE state='RUNNING' AND updated<?2",params![t,t-60])?;
+ db.execute("UPDATE job_control SET progress=0 WHERE id IN (SELECT id FROM jobs WHERE state='QUEUED')",[])?;
+ Ok(count)
+}
+fn cascade_cancel(db:&Connection,t:i64)->Result<()>{
+ db.execute("WITH RECURSIVE blocked(id) AS (SELECT id FROM jobs WHERE state IN ('FAILED','CANCELLED') UNION SELECT c.id FROM job_control c JOIN blocked b ON c.parent=b.id JOIN jobs j ON j.id=c.id WHERE j.state='QUEUED') UPDATE jobs SET state='CANCELLED',updated=?1,result='Tác vụ cha không thành công' WHERE state='QUEUED' AND id IN (SELECT id FROM blocked)",[t])?;
+ db.execute("UPDATE job_control SET parent=NULL WHERE id IN (SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED'))",[])?;
+ Ok(())
+}
 fn claim(db:&mut Connection,t:i64)->Result<Option<Job>>{
  let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
  // An expired lease can be recovered only for the same bounded read-only plan.
- tx.execute("UPDATE jobs SET state=CASE WHEN attempts<max_attempts THEN 'QUEUED' ELSE 'FAILED' END, updated=?1, result='Tác vụ gián đoạn' WHERE state='RUNNING' AND updated<?2",params![t,t-60])?;
- tx.execute("UPDATE jobs SET state='CANCELLED',updated=?1,result='Tác vụ cha không thành công' WHERE state='QUEUED' AND id IN (SELECT c.id FROM job_control c JOIN jobs p ON p.id=c.parent WHERE p.state IN ('FAILED','CANCELLED'))",[t])?;
- tx.execute("UPDATE job_control SET parent=NULL WHERE id IN (SELECT id FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED'))",[])?;
+ recover_jobs(&tx,t)?;
+ cascade_cancel(&tx,t)?;
  let active:i64=tx.query_row("SELECT count(*) FROM jobs WHERE state='RUNNING'",[],|r|r.get(0))?;
  if active>=2{tx.commit()?;return Ok(None);}
  let job=tx.query_row("SELECT j.id,j.plan,j.priority,j.due,j.state,j.attempts,j.max_attempts,j.result FROM jobs j LEFT JOIN job_control c ON c.id=j.id LEFT JOIN jobs p ON p.id=c.parent WHERE j.state='QUEUED' AND j.due<=?1 AND coalesce(c.paused,0)=0 AND (c.parent IS NULL OR p.state='DONE') ORDER BY j.priority DESC,j.due,j.created,j.rowid LIMIT 1",[t],|r|Ok(Job{id:r.get(0)?,plan:r.get(1)?,priority:r.get(2)?,due:r.get(3)?,state:r.get(4)?,attempts:r.get(5)?,max_attempts:r.get(6)?,result:r.get(7)?})).optional()?;
@@ -202,14 +219,18 @@ fn complete(db:&Connection,j:&Job,success:bool,output:&str,retryable:bool)->Resu
  let state=if success{"DONE"}else if retryable&&j.attempts<j.max_attempts{"QUEUED"}else{"FAILED"};
  let t=now();let due=if state=="QUEUED"{t+15*j.attempts}else{j.due};
  let output:String=output.chars().take(2048).collect();
- let changed=db.execute("UPDATE jobs SET state=?1,result=?2,due=?3,updated=?4 WHERE id=?5 AND state='RUNNING' AND attempts=?6",params![state,output,due,t,j.id,j.attempts])?;
+ let tx=db.unchecked_transaction()?;
+ let changed=tx.execute("UPDATE jobs SET state=?1,result=?2,due=?3,updated=?4 WHERE id=?5 AND state='RUNNING' AND attempts=?6",params![state,output,due,t,j.id,j.attempts])?;
  if changed==1{
-  db.execute("UPDATE job_control SET parent=CASE WHEN ?1 IN ('DONE','FAILED') THEN NULL ELSE parent END, progress=CASE WHEN ?1='DONE' THEN 100 WHEN ?1='QUEUED' THEN 0 ELSE progress END WHERE id=?2",params![state,j.id])?;
+  tx.execute("UPDATE job_control SET parent=CASE WHEN ?1 IN ('DONE','FAILED') THEN NULL ELSE parent END, progress=CASE WHEN ?1='DONE' THEN 100 WHEN ?1='QUEUED' THEN 0 ELSE progress END WHERE id=?2",params![state,j.id])?;
+  if state=="FAILED"{cascade_cancel(&tx,t)?;}
  }
- Ok(())
+ tx.commit()?;Ok(())
 }
 fn cancel(db:&Connection,id:&str)->Result<()>{
- if db.execute("UPDATE jobs SET state='CANCELLED',updated=?1,result='' WHERE id=?2 AND state IN ('QUEUED','RUNNING')",params![now(),id])?!=1{return Err("Không tìm thấy tác vụ đang chờ/chạy".into());}Ok(())
+ let tx=db.unchecked_transaction()?;let t=now();
+ if tx.execute("UPDATE jobs SET state='CANCELLED',updated=?1,result='' WHERE id=?2 AND state IN ('QUEUED','RUNNING')",params![t,id])?!=1{return Err("Không tìm thấy tác vụ đang chờ/chạy".into());}
+ cascade_cancel(&tx,t)?;tx.commit()?;Ok(())
 }
 async fn run_job(j:Job){
  let Ok(db)=open() else{return;};
@@ -276,17 +297,18 @@ pub fn transcript(request:&str,reply:&str,items:&[Intent]){
  })();
  if outcome.is_err(){eprintln!("Không lưu được hội thoại cục bộ.");}
 }
-fn conversation(db:&Connection,query:&str)->Result<String>{
+fn conversation(db:&Connection,query:&str)->Result<String>{conversation_page(db,query,i64::MAX)}
+fn conversation_page(db:&Connection,query:&str,before:i64)->Result<String>{
  if query.chars().count()>128{return Err("Tìm kiếm quá dài".into());}
  let query=query.trim().to_lowercase();
  // SQLite lower() is ASCII-only by default; use Rust Unicode lowercase on bounded local records.
- let mut q=db.prepare("SELECT at,request,reply,plan FROM conversation ORDER BY id DESC LIMIT 500")?;
- let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
+ let mut q=db.prepare("SELECT id,at,request,reply,plan FROM conversation WHERE id<?1 ORDER BY id DESC LIMIT 500")?;
+ let rows=q.query_map([before],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?;
  let mut result=Vec::new();
  for row in rows{
-  let (at,request,reply,plan)=row?;
+  let (id,at,request,reply,plan)=row?;
   if !query.is_empty()&&!request.to_lowercase().contains(&query)&&!plan.to_lowercase().contains(&query){continue;}
-  result.push(serde_json::json!({"at":at,"request":request,"reply":reply,"plan":plan}));
+  result.push(serde_json::json!({"id":id,"at":at,"request":request,"reply":reply,"plan":plan}));
   if result.len()==20{break;}
  }
  Ok(serde_json::to_string(&result)?)
@@ -473,6 +495,12 @@ pub fn command(args:&[String])->Result<String>{
   ["--history"]=>history(&db),
   ["--conversation"]=>conversation(&db,""),
   ["--conversation-search",query]=>conversation(&db,query),
+  ["--conversation-page",query,before]=>conversation_page(&db,query,before.parse::<i64>()?),
+  ["--conversation-delete",id]=>{
+   let id=id.parse::<i64>()?;
+   if db.execute("DELETE FROM conversation WHERE id=?1",[id])?!=1{return Err("Không tìm thấy bản ghi hội thoại".into());}
+   Ok("Đã xóa bản ghi hội thoại; metadata và backup cũ không thay đổi.".into())
+  }
   ["--transcript",mode] if matches!(*mode,"on"|"off")=>{db.execute("UPDATE settings SET value=?1 WHERE key='transcript_enabled'",[(*mode=="on") as i64])?;Ok("Đã cập nhật lưu hội thoại cục bộ".into())}
   ["--response-style",mode] if matches!(*mode,"compact"|"detailed")=>{db.execute("UPDATE settings SET value=?1 WHERE key='detailed_response'",[(*mode=="detailed") as i64])?;Ok("Đã lưu kiểu phản hồi".into())}
   ["--conversation-clear"]=>{db.execute("DELETE FROM conversation",[])?;Ok("Đã xóa hội thoại cục bộ; backup cũ không đổi".into())}
@@ -489,6 +517,7 @@ pub fn command(args:&[String])->Result<String>{
   }
   ["--backup-list"]=>backup_list(),
   ["--backup-check",name]=>check_backup(name),
+  ["--backup-delete",name]=>{let p=backup_file(name)?;fs::remove_file(p)?;Ok("Đã xóa backup được chọn, database hiện tại không thay đổi.".into())}
   ["--data-check"]=>{
    let quick:String=db.query_row("PRAGMA quick_check(1)",[],|r|r.get(0))?;
    let mut stmt=db.prepare("PRAGMA foreign_key_check")?;
@@ -591,6 +620,33 @@ mod tests{
   assert!(conversation(&c,"kiểm tra nhiệt độ").unwrap().contains("TEMP"));
   assert!(conversation(&c,"NHIỆT ĐỘ").unwrap().contains("TEMP"));
   assert_eq!(conversation(&c,"pin").unwrap(),"[]");
+ }
+ #[test]fn recovery_lease_attempt_limit(){
+  let mut c=db();
+  let a=enqueue(&mut c,"CPU",0,5,2).unwrap();
+  let first=claim(&mut c,now()).unwrap().unwrap();
+  assert_eq!(first.id,a);
+  c.execute("UPDATE jobs SET updated=?1 WHERE id=?2",params![now()-61,a]).unwrap();
+  let second=claim(&mut c,now()).unwrap().unwrap();
+  assert_eq!(second.attempts,2);
+  c.execute("UPDATE jobs SET updated=?1 WHERE id=?2",params![now()-61,a]).unwrap();
+  assert!(claim(&mut c,now()).unwrap().is_none());
+  assert_eq!(jobs(&c,20).unwrap()[0].state,"FAILED");
+ }
+ #[test]fn cancel_chain_immediately(){
+  let mut c=db();let ids=plan_chain(&mut c,"check cpu, ram and battery").unwrap();
+  cancel(&c,&ids[0]).unwrap();
+  assert!(jobs(&c,20).unwrap().iter().all(|j|j.state=="CANCELLED"));
+ }
+ #[test]fn conversation_pages_do_not_overlap(){
+  let c=db();
+  for _ in 0..25{c.execute("INSERT INTO conversation(at,request,reply,plan) VALUES(?1,'cpu','ok','CPU')",[now()]).unwrap();}
+  let a:serde_json::Value=serde_json::from_str(&conversation(&c,"cpu").unwrap()).unwrap();
+  let before=a[19]["id"].as_i64().unwrap();
+  let b:serde_json::Value=serde_json::from_str(&conversation_page(&c,"cpu",before).unwrap()).unwrap();
+  assert_eq!(a.as_array().unwrap().len(),20);
+  assert_eq!(b.as_array().unwrap().len(),5);
+  assert!(b.as_array().unwrap().iter().all(|r|r["id"].as_i64().unwrap()<before));
  }
  #[test]fn delayed_jobs_not_claimed(){
   let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());

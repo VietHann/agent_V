@@ -465,6 +465,7 @@ class Dashboard(Gtk.Window):
         self.button(data, "Chọn backup theo danh sách", lambda: self.load_selector("--backup-list", self.backup_select, "backup"))
         self.backup_name = Gtk.Entry(placeholder_text="backup-UUID.sqlite3")
         data.pack_start(self.backup_name, False, False, 0)
+        self.button(data, "Xóa backup đã chọn", self.delete_backup)
         self.button(data, "Kiểm tra backup đã chọn", lambda: self.run([AGENT, "--backup-check", self.backup_name.get_text().strip()], output=self.data_result))
         self.button(data, "Khôi phục metadata lịch sử từ backup", self.restore_history)
         self.label(data, "Chỉ nhập lịch sử công cụ, không khôi phục lịch chạy, quyền, hội thoại hoặc tác vụ đang chạy.")
@@ -497,6 +498,12 @@ class Dashboard(Gtk.Window):
         self.button(conversation, "Tóm tắt thống kê hội thoại", lambda: self.run([AGENT, "--conversation-summary"], output=self.conversation_text))
         self.button(conversation, "Xem hội thoại gần nhất", lambda: self.read_conversation(False))
         self.button(conversation, "Tìm hội thoại", lambda: self.read_conversation(True))
+        self.conversation_cursor = None
+        self.conversation_query = ""
+        self.button(conversation, "Xem trang cũ hơn", self.older_conversation)
+        self.conversation_id = Gtk.Entry(placeholder_text="ID bản ghi muốn xóa")
+        conversation.pack_start(self.conversation_id, False, False, 0)
+        self.button(conversation, "Xóa một bản ghi", self.delete_conversation_record)
         self.button(conversation, "Bật lưu nguyên văn (cục bộ)", self.enable_transcript)
         self.button(conversation, "Tắt lưu nguyên văn", lambda: self.run([AGENT, "--transcript", "off"], output=self.conversation_text))
         self.button(conversation, "Xóa hội thoại", self.clear_conversation)
@@ -956,7 +963,9 @@ class Dashboard(Gtk.Window):
     def poll_task_events(self):
         if self.closing:
             return False
-        if self.event_busy or not self.notify_enabled.get_active():
+        if self.event_busy:
+            return True
+        if not self.notify_enabled.get_active():
             self.event_seen = None
             return True
         self.event_busy = True
@@ -1089,21 +1098,64 @@ class Dashboard(Gtk.Window):
     def read_conversation(self, search):
         if self.busy:
             return
+        self.conversation_query = self.search_conversation.get_text().strip() if search else ""
+        self.conversation_cursor = None
+        self.load_conversation_page()
+
+    def older_conversation(self):
+        if self.busy:
+            return
+        if self.conversation_cursor is None:
+            self.conversation_text.set_text("Không còn trang cũ hơn hoặc chưa tải hội thoại.")
+            return
+        self.load_conversation_page()
+
+    def load_conversation_page(self):
         self.set_busy(True)
-        query = self.search_conversation.get_text().strip()
-        args = [AGENT, "--conversation-search", query] if search else [AGENT, "--conversation"]
+        args = [AGENT, "--conversation-page", self.conversation_query, str(self.conversation_cursor if self.conversation_cursor is not None else 9223372036854775807)]
         def worker():
             try:
                 rows = json.loads(subprocess.check_output(args, text=True, timeout=8, stderr=subprocess.DEVNULL))
-                lines = []
-                for row in rows:
-                    stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["at"]))
-                    lines.append(stamp + " | " + row["plan"] + "\nBạn: " + row["request"] + "\nAgent V: " + row["reply"])
-                text = "\n\n".join(lines) or "Chưa có hội thoại khớp."
-                GLib.idle_add(self.finish, True, text, self.conversation_text, None, None)
+                GLib.idle_add(self.show_conversation_page, rows)
             except (OSError, ValueError, subprocess.SubprocessError):
-                GLib.idle_add(self.finish, False, "Không đọc được hội thoại.", self.conversation_text, None, None)
+                GLib.idle_add(self.show_conversation_page, None)
         threading.Thread(target=worker, daemon=True).start()
+
+    def show_conversation_page(self, rows):
+        if self.closing:
+            return False
+        if rows is None:
+            return self.finish(False, "Không đọc được hội thoại.", self.conversation_text, None, None)
+        lines = []
+        for row in rows:
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["at"]))
+            lines.append("ID " + str(row["id"]) + " | " + stamp + " | " + row["plan"] + "\nBạn: " + row["request"] + "\nAgent V: " + row["reply"])
+        self.conversation_cursor = rows[-1]["id"] if len(rows) == 20 else None
+        self.set_busy(False)
+        self.conversation_text.set_text("\n\n".join(lines) or "Chưa có hội thoại khớp.")
+        return False
+
+    def delete_conversation_record(self):
+        record = self.conversation_id.get_text().strip()
+        if not record.isascii() or not record.isdigit():
+            self.notice.set_text("Nhập ID bản ghi hợp lệ.")
+            return
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Xóa bản ghi hội thoại đã chọn? Backup cũ không thay đổi.")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self.run([AGENT, "--conversation-delete", record], output=self.conversation_text)
+
+    def delete_backup(self):
+        name = self.backup_name.get_text().strip()
+        if not name:
+            self.notice.set_text("Chọn backup trước.")
+            return
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Xóa bản backup đã chọn? Không thể hoàn tác thao tác này.")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self.run([AGENT, "--backup-delete", name], output=self.data_result)
 
     def restore_history(self):
         name = self.backup_name.get_text().strip()

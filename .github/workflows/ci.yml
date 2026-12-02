@@ -98,6 +98,8 @@ jobs:
           target/debug/agent-v --data-check
       - name: Local MCP integration test
         run: python3 scripts/test-mcp-local.py
+      - name: Local service integration test
+        run: python3 scripts/test-local-service.py
       - name: Release build
         if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed
         env:
