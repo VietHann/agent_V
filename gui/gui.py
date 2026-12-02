@@ -131,6 +131,9 @@ class Dashboard(Gtk.Window):
         self.ui_preferences = load_ui_preferences()
         self.integration_poll_busy = False
         self.integration_timer = None
+        self.alert_seen = None
+        self.alert_poll_busy = False
+        self.alert_timer = None
         self.queue_timer = None
         self.service_timer = None
         self.service_poll_busy = False
@@ -370,6 +373,7 @@ class Dashboard(Gtk.Window):
         data.pack_start(self.data_result, False, False, 0)
         for title, args in [("Tóm tắt lịch sử", ["--history"]), ("Bật lưu lịch sử", ["--memory", "on"]), ("Tắt lưu lịch sử", ["--memory", "off"]), ("Xuất JSON cục bộ", ["--data-export"]), ("Sao lưu SQLite", ["--data-backup"]), ("Danh sách quyền tool", ["--policy"])]:
             self.button(data, title, lambda a=args: self.run([AGENT]+a, output=self.data_result))
+        self.button(data, "Kiểm tra tính toàn vẹn SQLite", lambda: self.run([AGENT, "--data-check"], output=self.data_result))
         self.button(data, "Trạng thái bộ nhớ", lambda: self.run([AGENT, "--memory-status"], output=self.data_result))
         self.button(data, "Nhập lịch sử JSON cũ", lambda: self.run([AGENT, "--data-import-legacy"], output=self.data_result))
         self.button(data, "Xem lịch sử đã nhập", lambda: self.run([AGENT, "--legacy-history"], output=self.data_result))
@@ -453,6 +457,31 @@ class Dashboard(Gtk.Window):
         self.button(preferences, "Thử thông báo desktop", lambda: self.notify_local("Agent V", "Thông báo thử nghiệm tại máy."))
         self.label(preferences, "Thiết lập giao diện và thông báo được lưu cục bộ. Chỉ thông báo khi GUI đang mở. Không gửi thông báo qua Telegram.")
 
+        alerts = self.page(stack, "alerts", "Cảnh báo")
+        self.label(alerts, "Tùy chỉnh ngưỡng từng chỉ số. TEMP 60–100°C; RAM/ổ đĩa 50–99%; pin 5–50%. Cảnh báo pin chỉ khi đang xả.")
+        self.alert_kind = Gtk.ComboBoxText()
+        for kind in ("TEMP", "RAM", "DISK", "BATTERY"):
+            self.alert_kind.append_text(kind)
+        self.alert_kind.set_active(0)
+        alerts.pack_start(self.alert_kind, False, False, 0)
+        self.alert_threshold = Gtk.SpinButton.new_with_range(5, 100, 1)
+        self.alert_threshold.set_value(90)
+        alerts.pack_start(self.alert_threshold, False, False, 0)
+        self.alert_enabled = Gtk.CheckButton(label="Bật cảnh báo đã chọn")
+        self.alert_enabled.set_active(True)
+        alerts.pack_start(self.alert_enabled, False, False, 0)
+        self.alert_result = Gtk.Label(label="Chưa đọc cấu hình.", xalign=0)
+        self.alert_result.set_line_wrap(True)
+        self.alert_result.set_selectable(True)
+        alerts.pack_start(self.alert_result, False, False, 0)
+        self.button(alerts, "Xem cấu hình", lambda: self.run([AGENT, "--alert-settings"], output=self.alert_result))
+        self.button(alerts, "Lưu ngưỡng và trạng thái", lambda: self.run([AGENT, "--alert-set", self.alert_kind.get_active_text(), str(self.alert_threshold.get_value_as_int()), "on" if self.alert_enabled.get_active() else "off"], output=self.alert_result))
+        self.button(alerts, "Xem lịch sử cảnh báo", self.show_alert_events)
+        self.alert_notifications = Gtk.CheckButton(label="Thông báo cảnh báo mới khi GUI đang mở")
+        self.alert_notifications.set_active(self.ui_preferences.get("alert_notifications") is True)
+        self.alert_notifications.connect("toggled", self.save_alert_preference)
+        alerts.pack_start(self.alert_notifications, False, False, 0)
+
         logs = self.page(stack, "logs", "Nhật ký")
         self.log_text = Gtk.Label(label="Chưa có thao tác trong phiên GUI.", xalign=0)
         self.log_text.set_selectable(True)
@@ -499,6 +528,8 @@ class Dashboard(Gtk.Window):
             GLib.source_remove(self.monitor_timer)
         if self.queue_timer is not None:
             GLib.source_remove(self.queue_timer)
+        if self.alert_timer is not None:
+            GLib.source_remove(self.alert_timer)
         if self.service_timer is not None:
             GLib.source_remove(self.service_timer)
         if self.integration_timer is not None:
@@ -608,6 +639,55 @@ class Dashboard(Gtk.Window):
             self.refresh_queue()
         return True
 
+    def save_alert_preference(self, widget):
+        self.ui_preferences["alert_notifications"] = widget.get_active()
+        self.alert_seen = None
+        self.persist_ui()
+
+    def show_alert_events(self):
+        self.read_alert_events(True)
+
+    def poll_alert_events(self):
+        if self.closing:
+            return False
+        if self.alert_notifications.get_active():
+            self.read_alert_events(False)
+        else:
+            self.alert_seen = None
+        return True
+
+    def read_alert_events(self, manual):
+        if self.closing or self.alert_poll_busy:
+            return
+        self.alert_poll_busy = True
+        def worker():
+            try:
+                rows = json.loads(subprocess.check_output([AGENT, "--alert-events"], text=True, timeout=5, stderr=subprocess.DEVNULL))
+                GLib.idle_add(self.receive_alert_events, rows, manual)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                GLib.idle_add(self.receive_alert_events, None, manual)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def receive_alert_events(self, rows, manual):
+        self.alert_poll_busy = False
+        if self.closing:
+            return False
+        if rows is None:
+            if manual:
+                self.alert_result.set_text("Không đọc được lịch sử cảnh báo.")
+            return False
+        names = {"TEMP": "CPU nóng", "RAM": "RAM gần đầy", "DISK": "Ổ đĩa gần đầy", "BATTERY": "Pin yếu"}
+        if manual:
+            self.alert_result.set_text("\n".join(time.strftime("%d/%m %H:%M", time.localtime(row["at"])) + " | " + names.get(row["kind"], row["kind"]) + " | " + ("Bật" if row["active"] else "Hết cảnh báo") + " | " + str(round(row["value"], 1)) for row in rows[:30]) or "Chưa có cảnh báo.")
+        latest = max((row["id"] for row in rows), default=0)
+        if self.alert_notifications.get_active():
+            if self.alert_seen is not None:
+                new = [row for row in rows if row["id"] > self.alert_seen and row["active"] and time.time() - row["at"] < 180]
+                if new:
+                    self.notify_local("Agent V — Cảnh báo", ", ".join(sorted({names.get(row["kind"], row["kind"]) for row in new})))
+            self.alert_seen = latest
+        return False
+
     def poll_task_events(self):
         if self.closing:
             return False
@@ -710,7 +790,11 @@ class Dashboard(Gtk.Window):
             "\nSức khỏe pin: " + fmt("battery_health") + " | Nhiệt CPU: " + fmt("temp", " °C"))
         alerts = history.get("alerts", [])
         names = {"TEMP": "CPU nóng", "RAM": "RAM gần đầy", "DISK": "Ổ đĩa gần đầy", "BATTERY": "Pin yếu"}
-        self.resource_alerts.set_text("Cảnh báo service: " + (", ".join(names.get(a["kind"], a["kind"]) for a in alerts) if alerts else "Không có cảnh báo đang ghi nhận"))
+        last_sample = history.get("last_sample")
+        if last_sample is None or time.time() - last_sample > 150:
+            self.resource_alerts.set_text("Cảnh báo: dữ liệu service chưa có hoặc đã cũ.")
+        else:
+            self.resource_alerts.set_text("Cảnh báo service: " + (", ".join(names.get(a["kind"], a["kind"]) for a in alerts) if alerts else "Không có cảnh báo đang ghi nhận"))
         points = history.get("history", [])
         self.chart_points = points
         self.chart.queue_draw()
@@ -1149,6 +1233,7 @@ if __name__ == "__main__":
     else:
         window.monitor_timer = GLib.timeout_add_seconds(10, window.poll_task_events)
         window.queue_timer = GLib.timeout_add_seconds(5, window.poll_queue)
+        window.alert_timer = GLib.timeout_add_seconds(15, window.poll_alert_events)
         window.integration_timer = GLib.timeout_add_seconds(30, window.poll_integrations)
         window.service_timer = GLib.timeout_add_seconds(15, window.poll_service)
         GLib.idle_add(lambda: (window.poll_service(), False)[1])

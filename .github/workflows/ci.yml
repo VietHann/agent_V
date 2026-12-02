@@ -74,6 +74,21 @@ jobs:
         run: cargo test --all-targets
       - name: Clippy
         run: cargo clippy --all-targets
+      - name: Development CLI smoke test
+        run: |
+          cargo build
+          export HOME="$(mktemp -d)"
+          target/debug/agent-v --queue
+          target/debug/agent-v --data-check
+          target/debug/agent-v --alert-settings
+          target/debug/agent-v --alert-set RAM 85 on
+          target/debug/agent-v --alert-events
+          target/debug/agent-v --resource-history
+          target/debug/agent-v --metrics
+          target/debug/agent-v --integration-info
+          target/debug/agent-v --data-backup
+          target/debug/agent-v --data-export
+          target/debug/agent-v --data-check
       - name: Release build
         if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed
         env:

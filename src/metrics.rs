@@ -1,7 +1,7 @@
 //! Local aggregate resource metrics. No process, interface address, or personal file data.
 use serde::{Serialize,Deserialize};
 use std::{fs,path::Path,time::{Duration,Instant,SystemTime,UNIX_EPOCH},collections::BTreeMap};
-use rusqlite::{params,Connection};
+use rusqlite::{params,Connection,OptionalExtension};
 #[derive(Debug,Default,Serialize,Deserialize,Clone)]
 pub struct Sample {
  pub at:i64,pub cpu:Option<f64>,pub ram:Option<f64>,pub disk:Option<f64>,
@@ -77,22 +77,36 @@ pub async fn sample()->Sample{
  Sample{at,cpu,ram:read("/proc/meminfo").and_then(|s|mem(&s)),disk:d.map(|d|d.0),disk_total_gib:d.map(|d|d.1),disk_free_gib:d.map(|d|d.2),gpu,gpu_count,rx_bps:net.map(|n|n.0),tx_bps:net.map(|n|n.1),battery,battery_health,discharging,temp:temp()}
 }
 const SCHEMA:&str="CREATE TABLE IF NOT EXISTS resource_samples(at INTEGER PRIMARY KEY, cpu REAL, ram REAL, disk REAL, gpu REAL, temp REAL, battery REAL); CREATE TABLE IF NOT EXISTS resource_alerts(kind TEXT PRIMARY KEY, active INTEGER NOT NULL, value REAL NOT NULL, at INTEGER NOT NULL);";
-fn init(db:&Connection)->rusqlite::Result<()>{db.execute_batch(SCHEMA)}
+fn init(db:&Connection)->rusqlite::Result<()>{
+ db.execute_batch(SCHEMA)?;
+ db.execute_batch("CREATE TABLE IF NOT EXISTS alert_settings(kind TEXT PRIMARY KEY, threshold REAL NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN(0,1))); CREATE TABLE IF NOT EXISTS alert_events(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, active INTEGER NOT NULL, value REAL NOT NULL, at INTEGER NOT NULL);")
+}
 const RULES:[(&str,f64,f64,bool);4]=[("TEMP",90.0,85.0,false),("RAM",90.0,85.0,false),("DISK",90.0,85.0,false),("BATTERY",15.0,20.0,true)];
+fn threshold_valid(kind:&str,threshold:f64)->bool{
+ threshold.is_finite()&&match kind{"TEMP"=>(60.0..=100.0).contains(&threshold),"RAM"|"DISK"=>(50.0..=99.0).contains(&threshold),"BATTERY"=>(5.0..=50.0).contains(&threshold),_=>false}
+}
+fn rule(db:&Connection,kind:&str,default:f64)->rusqlite::Result<(f64,bool)>{
+ Ok(db.query_row("SELECT threshold,enabled FROM alert_settings WHERE kind=?1",[kind],|r|Ok((r.get::<_,f64>(0)?,r.get::<_,i64>(1)?==1))).optional()?.filter(|(v,_)|threshold_valid(kind,*v)).unwrap_or((default,true)))
+}
 fn transition(value:f64,active:bool,trigger:f64,reset:f64,low:bool)->bool{
  if low {if active{value<reset}else{value<=trigger}}else if active{value>reset}else{value>=trigger}
 }
 fn record(db:&mut Connection,s:&Sample)->rusqlite::Result<()>{
  init(db)?;let tx=db.transaction()?;
  tx.execute("INSERT OR REPLACE INTO resource_samples VALUES(?1,?2,?3,?4,?5,?6,?7)",params![s.at,s.cpu,s.ram,s.disk,s.gpu,s.temp,s.battery])?;
- for ((kind,trigger,reset,low),value) in RULES.into_iter().zip([s.temp,s.ram,s.disk,s.battery]){
+ for ((kind,default,default_reset,low),value) in RULES.into_iter().zip([s.temp,s.ram,s.disk,s.battery]){
+  let (trigger,enabled)=rule(&tx,kind,default)?;
+  let reset=trigger+(default_reset-default);
   let Some(value)=value else{continue;};
   let old=tx.query_row("SELECT active FROM resource_alerts WHERE kind=?1",[kind],|r|r.get::<_,i64>(0)).unwrap_or(0)!=0;
-  let active=if kind=="BATTERY"&&!s.discharging{false}else{transition(value,old,trigger,reset,low)};
+  let active=enabled && !(kind=="BATTERY"&&!s.discharging) && transition(value,old,trigger,reset,low);
+  if active!=old{tx.execute("INSERT INTO alert_events(kind,active,value,at) VALUES(?1,?2,?3,?4)",params![kind,active as i64,value,s.at])?;}
   tx.execute("INSERT INTO resource_alerts VALUES(?1,?2,?3,?4) ON CONFLICT(kind) DO UPDATE SET active=excluded.active,value=excluded.value,at=CASE WHEN active!=excluded.active THEN excluded.at ELSE at END",params![kind,active as i64,value,s.at])?;
  }
  tx.execute("DELETE FROM resource_samples WHERE at<?1",[s.at-86400])?;
  tx.execute("DELETE FROM resource_samples WHERE at IN (SELECT at FROM resource_samples ORDER BY at DESC LIMIT -1 OFFSET 1440)",[])?;
+ tx.execute("DELETE FROM alert_events WHERE at<?1",[s.at-604800])?;
+ tx.execute("DELETE FROM alert_events WHERE id IN (SELECT id FROM alert_events ORDER BY id DESC LIMIT -1 OFFSET 500)",[])?;
  tx.commit()
 }
 #[derive(Serialize)]struct Point{at:i64,cpu:Option<f64>,ram:Option<f64>,gpu:Option<f64>}
@@ -101,9 +115,35 @@ pub fn history()->Result<String,Box<dyn std::error::Error>>{
  let db=crate::store::open()?;init(&db)?;
  let mut q=db.prepare("SELECT at,cpu,ram,gpu FROM resource_samples ORDER BY at DESC LIMIT 120")?;
  let mut rows=q.query_map([],|r|Ok(Point{at:r.get(0)?,cpu:r.get(1)?,ram:r.get(2)?,gpu:r.get(3)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;rows.reverse();
- let mut a=db.prepare("SELECT kind,value,at FROM resource_alerts WHERE active=1 ORDER BY kind")?;
+ let mut a=db.prepare("SELECT a.kind,a.value,a.at FROM resource_alerts a LEFT JOIN alert_settings s ON s.kind=a.kind WHERE a.active=1 AND coalesce(s.enabled,1)=1 ORDER BY a.kind")?;
  let alerts=a.query_map([],|r|Ok(Alert{kind:r.get(0)?,value:r.get(1)?,at:r.get(2)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
- Ok(serde_json::json!({"history":rows,"alerts":alerts}).to_string())
+ let last_sample:Option<i64>=db.query_row("SELECT max(at) FROM resource_samples",[],|r|r.get(0))?;
+ Ok(serde_json::json!({"history":rows,"alerts":alerts,"last_sample":last_sample}).to_string())
+}
+pub fn command(args:&[String])->Result<String,Box<dyn std::error::Error>>{
+ let db=crate::store::open()?;init(&db)?;
+ match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(){
+  ["--alert-settings"]=>{
+   let mut rows=Vec::new();
+   for (kind,default,_,_) in RULES{let (threshold,enabled)=rule(&db,kind,default)?;rows.push(serde_json::json!({"kind":kind,"threshold":threshold,"enabled":enabled}));}
+   Ok(serde_json::to_string(&rows)?)
+  }
+  ["--alert-set",kind,threshold,mode]=>{
+   let threshold:f64=threshold.parse()?;
+   if !threshold_valid(kind,threshold)||!matches!(*mode,"on"|"off"){return Err("Ngưỡng hoặc trạng thái không hợp lệ".into());}
+   let tx=db.unchecked_transaction()?;
+   tx.execute("INSERT INTO alert_settings VALUES(?1,?2,?3) ON CONFLICT(kind) DO UPDATE SET threshold=excluded.threshold,enabled=excluded.enabled",params![kind,threshold,(*mode=="on") as i64])?;
+   tx.execute("DELETE FROM resource_alerts WHERE kind=?1",[kind])?;
+   tx.commit()?;
+   Ok("Đã cập nhật cảnh báo; áp dụng khi có mẫu tiếp theo.".into())
+  }
+  ["--alert-events"]=>{
+   let mut q=db.prepare("SELECT id,kind,active,value,at FROM alert_events ORDER BY id DESC LIMIT 100")?;
+   let rows=q.query_map([],|r|Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"active":r.get::<_,i64>(2)?==1,"value":r.get::<_,f64>(3)?,"at":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+   Ok(serde_json::to_string(&rows)?)
+  }
+  _=>Err("Lệnh cảnh báo không hợp lệ".into())
+ }
 }
 pub async fn worker(){
  loop{
@@ -114,6 +154,16 @@ pub async fn worker(){
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn custom_alerts_and_events(){
+  let mut db=Connection::open_in_memory().unwrap();init(&db).unwrap();
+  assert!(!threshold_valid("RAM",100.0));assert!(!threshold_valid("TEMP",f64::NAN));
+  db.execute("INSERT INTO alert_settings VALUES('RAM',75,1),('TEMP',90,0)",[]).unwrap();
+  let mut s=Sample{at:100000,ram:Some(80.0),temp:Some(95.0),..Sample::default()};
+  record(&mut db,&s).unwrap();s.at+=60;record(&mut db,&s).unwrap();
+  assert_eq!(db.query_row("SELECT count(*) FROM alert_events",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+  s.at+=60;s.ram=Some(69.0);record(&mut db,&s).unwrap();
+  assert_eq!(db.query_row("SELECT count(*) FROM alert_events",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+ }
  #[test]fn counters(){assert_eq!(cpu_delta((100,50),(200,75)),Some(75.0));assert_eq!(cpu_delta((100,50),(10,5)),None);assert_eq!(mem("MemTotal: 1000 kB\nMemAvailable: 250 kB"),Some(75.0));
  let a=networks("eth0: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0");let b=networks("eth0: 300 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0");assert_eq!(network_delta(&a,&b,2.0),Some((100.0,200.0)));assert!(network_delta(&b,&a,1.0).is_none());}
  #[test]fn alerts_and_retention(){let mut db=Connection::open_in_memory().unwrap();let mut s=Sample{at:100000,cpu:Some(50.0),ram:Some(92.0),disk:Some(91.0),temp:Some(92.0),battery:Some(10.0),discharging:true,..Sample::default()};record(&mut db,&s).unwrap();let count=|db:&Connection|db.query_row("SELECT count(*) FROM resource_alerts WHERE active=1",[],|r|r.get::<_,i64>(0)).unwrap();assert_eq!(count(&db),4);

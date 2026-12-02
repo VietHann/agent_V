@@ -424,6 +424,13 @@ pub fn command(args:&[String])->Result<String>{
   ["--memory-clear"]=>{let tx=db.transaction()?;tx.execute("DELETE FROM observations",[])?;tx.execute("DELETE FROM conversation",[])?;tx.commit()?;Ok("Đã xóa lịch sử metadata và hội thoại".into())}
   ["--data-prune",days]=>{let days:i64=days.parse()?;if !(1..=365).contains(&days){return Err("Retention 1–365 ngày".into());}db.execute("UPDATE settings SET value=?1 WHERE key='retention_days'",[days])?;prune(&db)?;Ok("Đã cập nhật retention và dọn dữ liệu hết hạn".into())}
   ["--data-export"]=>Ok(format!("Đã xuất dữ liệu cục bộ: {}",export(&db,false)?.display())),
+  ["--data-check"]=>{
+   let quick:String=db.query_row("PRAGMA quick_check(1)",[],|r|r.get(0))?;
+   let mut stmt=db.prepare("PRAGMA foreign_key_check")?;
+   let violations=stmt.exists([])?;
+   if quick!="ok"||violations{return Err("SQLite integrity check thất bại".into());}
+   Ok("SQLite: quick_check OK | foreign_key_check OK".into())
+  }
   ["--data-backup"]=>Ok(format!("Đã sao lưu SQLite cục bộ: {}",export(&db,true)?.display())),
   _=>Err("Tham số không hợp lệ; xem docs/REQUIREMENTS.md".into()),
  }
