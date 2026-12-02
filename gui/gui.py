@@ -14,7 +14,7 @@ import sys
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib, Gio
+from gi.repository import Gtk, GLib, Gio, Gdk
 
 CONFIG = Path.home() / ".config/agent-v/telegram.env"
 KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_ID", "AGENT_V_GPT", "AGENT_V_GPT_MODEL", "AGENT_V_MODE")
@@ -178,6 +178,26 @@ def bounded_chat_history(turns, prompt):
         kept.append(turn)
         budget -= size
     return list(reversed(kept))
+
+
+HANDOFF_APPS = ("AGY Lab", "Codex CLI", "Claude Code", "Gemini CLI", "VS Code")
+HANDOFF_STATES = ("DRAFT", "HANDED_OFF", "REVIEW", "DONE", "CANCELLED")
+
+
+def handoff_text(app, task, acceptance):
+    if app not in HANDOFF_APPS:
+        raise ValueError("Ứng dụng không hợp lệ.")
+    task, acceptance = task.strip(), acceptance.strip()
+    if not task or len(task.encode("utf-8")) > 4096 or len(acceptance.encode("utf-8")) > 2048:
+        raise ValueError("Yêu cầu phải có nội dung, tối đa 4096 byte; tiêu chí tối đa 2048 byte.")
+    return "Ứng dụng dự kiến: " + app + "\nYêu cầu:\n" + task + "\nTiêu chí nghiệm thu:\n" + (acceptance or "Người dùng kiểm tra kết quả.") 
+
+
+def handoff_review(result):
+    result = result.strip()
+    if not result or len(result.encode("utf-8")) > 8192:
+        raise ValueError("Kết quả phải có nội dung, tối đa 8192 byte.")
+    return "Đã nhận nội dung do người dùng nhập (" + str(len(result.encode("utf-8"))) + " byte). Chưa xác minh kết quả hoặc tác vụ thực tế."
 
 
 class Dashboard(Gtk.Window):
@@ -393,6 +413,47 @@ class Dashboard(Gtk.Window):
         self.refresh_recent_workspaces()
         self.label(integrations, "Trạng thái native chỉ khớp executable trực tiếp, không phát hiện đầy đủ CLI chạy qua Node hoặc script. MCP chỉ đọc metadata; chưa điều phối coding agent.")
         self.button(integrations, "Mở tài liệu tích hợp", lambda: self.run(["/usr/bin/xdg-open", "https://github.com/VietHann/agent_V/blob/main/docs/RESEARCH.md"]))
+
+        handoff = self.page(stack, "handoff", "Bàn giao công việc")
+        self.label(handoff, "Phiếu công việc thủ công, chỉ giữ trong RAM của GUI. Agent V không tự gửi prompt tới coding agent, không thực thi lệnh, không theo dõi tiến trình bên ngoài. Trạng thái do bạn tự cập nhật.")
+        self.handoff_app = Gtk.ComboBoxText()
+        for name in HANDOFF_APPS:
+            self.handoff_app.append_text(name)
+        self.handoff_app.set_active(0)
+        handoff.pack_start(self.handoff_app, False, False, 0)
+        self.handoff_task = Gtk.TextView()
+        self.handoff_task.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.handoff_task.set_size_request(-1, 110)
+        self.label(handoff, "Yêu cầu công việc (tối đa 4096 byte)")
+        handoff.pack_start(self.handoff_task, False, False, 0)
+        self.handoff_acceptance = Gtk.TextView()
+        self.handoff_acceptance.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.handoff_acceptance.set_size_request(-1, 80)
+        self.label(handoff, "Tiêu chí nghiệm thu (tối đa 2048 byte)")
+        handoff.pack_start(self.handoff_acceptance, False, False, 0)
+        self.handoff_preview = Gtk.Label(label="Chưa có phiếu.", xalign=0)
+        self.handoff_preview.set_line_wrap(True)
+        self.handoff_preview.set_selectable(True)
+        handoff.pack_start(self.handoff_preview, False, False, 0)
+        self.button(handoff, "Xem trước phiếu công việc", self.preview_handoff)
+        self.button(handoff, "Sao chép phiếu vào clipboard", self.copy_handoff)
+        self.handoff_state = Gtk.ComboBoxText()
+        for state in HANDOFF_STATES:
+            self.handoff_state.append_text(state)
+        self.handoff_state.set_active(0)
+        self.label(handoff, "Trạng thái tự khai báo")
+        handoff.pack_start(self.handoff_state, False, False, 0)
+        self.handoff_result = Gtk.TextView()
+        self.handoff_result.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.handoff_result.set_size_request(-1, 120)
+        self.label(handoff, "Dán kết quả hoặc ghi chú đã kiểm tra (tối đa 8192 byte)")
+        handoff.pack_start(self.handoff_result, False, False, 0)
+        self.handoff_review_label = Gtk.Label(label="Chưa có kết quả.", xalign=0)
+        self.handoff_review_label.set_line_wrap(True)
+        handoff.pack_start(self.handoff_review_label, False, False, 0)
+        self.button(handoff, "Kiểm tra định dạng kết quả nhập", self.review_handoff)
+        self.button(handoff, "Sao chép kết quả để tự đối chiếu", self.copy_handoff_result)
+        self.button(handoff, "Tạo phiếu mới", self.clear_handoff)
 
         mcp = self.page(stack, "mcp", "MCP")
         self.label(mcp, "Chỉ kết nối server HTTP cục bộ đang chạy ở 127.0.0.1:<port>/mcp. Hỗ trợ handshake 2025; không gửi credential, không thực thi tool. Mọi kết nối do bạn chủ động yêu cầu.")
@@ -1320,6 +1381,62 @@ class Dashboard(Gtk.Window):
             self.notice.set_text("Đã yêu cầu VS Code mở workspace." if ok else "Không mở được workspace.")
         except GLib.Error:
             self.notice.set_text("Không mở được workspace bằng VS Code.")
+
+    @staticmethod
+    def textview_content(widget):
+        buf = widget.get_buffer()
+        return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+
+    def build_handoff(self):
+        return handoff_text(self.handoff_app.get_active_text(), self.textview_content(self.handoff_task), self.textview_content(self.handoff_acceptance))
+
+    def preview_handoff(self):
+        try:
+            self.handoff_preview.set_text(self.build_handoff())
+        except ValueError as exc:
+            self.handoff_preview.set_text(str(exc))
+
+    def copy_handoff(self):
+        try:
+            text = self.build_handoff()
+            dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Sao chép phiếu vào clipboard hệ thống? Ứng dụng khác có thể đọc clipboard. Không tự gửi hay chạy công việc.")
+            response = dialog.run()
+            dialog.destroy()
+            if response == Gtk.ResponseType.YES:
+                clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                clipboard.set_text(text, -1)
+                self.handoff_preview.set_text(text)
+                self.notice.set_text("Đã sao chép phiếu. Bạn tự dán và kiểm tra ở ứng dụng đích.")
+        except ValueError as exc:
+            self.notice.set_text(str(exc))
+
+    def review_handoff(self):
+        try:
+            self.handoff_review_label.set_text(handoff_review(self.textview_content(self.handoff_result)))
+        except ValueError as exc:
+            self.handoff_review_label.set_text(str(exc))
+
+    def copy_handoff_result(self):
+        text = self.textview_content(self.handoff_result).strip()
+        try:
+            handoff_review(text)
+        except ValueError as exc:
+            self.notice.set_text(str(exc))
+            return
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text="Sao chép kết quả đã nhập vào clipboard hệ thống? Kiểm tra thông tin nhạy cảm trước.")
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+            self.notice.set_text("Đã sao chép kết quả do bạn nhập.")
+
+    def clear_handoff(self):
+        self.handoff_task.get_buffer().set_text("")
+        self.handoff_acceptance.get_buffer().set_text("")
+        self.handoff_result.get_buffer().set_text("")
+        self.handoff_preview.set_text("Chưa có phiếu.")
+        self.handoff_review_label.set_text("Chưa có kết quả.")
+        self.handoff_state.set_active(0)
 
     def persist_ui(self):
         try:

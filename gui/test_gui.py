@@ -43,6 +43,16 @@ class LocalDiagnosticsTests(unittest.TestCase):
         self.assertEqual([t["user"] for t in gui.bounded_chat_history(turns, "hi")], ["3","4","5","6"])
         large = [{"user": "x"*8192, "assistant": "y"*16384} for _ in range(4)]
         self.assertEqual(len(gui.bounded_chat_history(large, "hi")), 1)
+    def test_handoff_is_plain_text_and_bounded(self):
+        text = gui.handoff_text("Codex CLI", "Review a README", "Check grammar")
+        self.assertIn("Review a README", text)
+        self.assertIn("Check grammar", text)
+        for app, task, criteria in [("unknown", "x", ""), ("Codex CLI", "", ""), ("Codex CLI", "x"*4097, ""), ("Codex CLI", "x", "y"*2049)]:
+            with self.assertRaises(ValueError):
+                gui.handoff_text(app, task, criteria)
+        self.assertIn("Chưa xác minh", gui.handoff_review("manual report"))
+        with self.assertRaises(ValueError):
+            gui.handoff_review("x"*8193)
     def test_ui_preferences_roundtrip(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
             self.assertEqual(gui.load_ui_preferences(), {})

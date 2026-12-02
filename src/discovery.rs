@@ -99,7 +99,7 @@ fn candidate(path:&Path,program:&str)->Candidate{
     Candidate{version,source}
 }
 #[derive(serde::Serialize)]
-struct Integration{ label:&'static str, program:&'static str, detected:bool, version:Option<String>, capability:&'static str, version_source:&'static str, candidates:Vec<Candidate>, running_native:usize }
+struct Integration{ label:&'static str, program:&'static str, manual_handoff:bool, detected:bool, version:Option<String>, capability:&'static str, version_source:&'static str, candidates:Vec<Candidate>, running_native:usize }
 pub fn metadata()->String{
     let home=std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let path=std::env::var_os("PATH");
@@ -113,7 +113,7 @@ pub fn metadata()->String{
         let version_source=if npm.is_some(){"npm_metadata"}else if deb.is_some(){"deb_metadata"}else{"unknown"};
         let version=npm.or(deb);
         let running_native=running_matches(Path::new("/proc"),uid,&files);
-        Integration{label,program,detected:!files.is_empty(),version,capability:if files.is_empty(){"NOT_FOUND"}else{"DISCOVERY_ONLY"},version_source,candidates:files.iter().map(|p|candidate(p,program)).collect(),running_native}
+        Integration{label,program,manual_handoff:matches!(program,"agy-lab"|"codex"|"gemini"|"claude"|"code"),detected:!files.is_empty(),version,capability:if files.is_empty(){"NOT_FOUND"}else{"DISCOVERY_ONLY"},version_source,candidates:files.iter().map(|p|candidate(p,program)).collect(),running_native}
     }).collect::<Vec<_>>();
     serde_json::to_string(&rows).unwrap_or_else(|_|"[]".into())
 }
