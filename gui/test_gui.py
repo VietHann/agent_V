@@ -38,6 +38,11 @@ class LocalDiagnosticsTests(unittest.TestCase):
             values["AGENT_V_MODE"] = "unknown"
             with self.assertRaises(ValueError):
                 gui.save_config(values)
+    def test_chat_history_bounds(self):
+        turns = [{"user": str(i), "assistant": "ok"} for i in range(7)]
+        self.assertEqual([t["user"] for t in gui.bounded_chat_history(turns, "hi")], ["3","4","5","6"])
+        large = [{"user": "x"*8192, "assistant": "y"*16384} for _ in range(4)]
+        self.assertEqual(len(gui.bounded_chat_history(large, "hi")), 1)
     def test_ui_preferences_roundtrip(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
             self.assertEqual(gui.load_ui_preferences(), {})

@@ -113,7 +113,7 @@ async fn main() -> std::process::ExitCode {
     if arg.as_deref()==Some("--gpt-status"){
         return match chatgpt::profile_status(){Ok(s)=>{println!("{s}");std::process::ExitCode::SUCCESS},Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
     }
-    if let Some(command @ ("--gpt-chat"|"--gpt-health-summary"|"--gpt-history-summary"|"--gpt-tool-preview"))=arg.as_deref(){
+    if let Some(command @ ("--gpt-chat-context"|"--gpt-chat"|"--gpt-health-summary"|"--gpt-history-summary"|"--gpt-tool-preview"))=arg.as_deref(){
         return match chatgpt::local_ai(command).await{Ok(())=>std::process::ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");std::process::ExitCode::FAILURE}};
     }
     if let Some(command @ ("--gpt-login" | "--gpt-models" | "--gpt-logout" | "--gpt-check")) = arg.as_deref() {

@@ -180,7 +180,7 @@ pub fn plugin_command(args:&[String])->Result<String,&'static str>{
             return Ok(serde_json::json!({"schema_version":plugin_schema(),"aliases":rows}).to_string());
         }
         ["--plugin-preview",alias,target]=>{
-            let _=Plugins::parse(&serde_json::json!({"aliases":{(alias):target}}).to_string())?;
+            let _=Plugins::parse(&serde_json::json!({"aliases":{(*alias):target}}).to_string())?;
             let p=Plugins::load(&path)?;
             if !p.aliases.contains_key(*alias)&&p.aliases.len()>=32{return Err("Quá nhiều alias");}
             let allowed=crate::store::permitted(&[from_name(target)]);

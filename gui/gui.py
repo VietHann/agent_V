@@ -168,6 +168,18 @@ def export_diagnostics(text):
     return name
 
 
+def bounded_chat_history(turns, prompt):
+    budget = 32768 - len(prompt.encode("utf-8"))
+    kept = []
+    for turn in reversed(turns[-4:]):
+        size = len(turn["user"].encode("utf-8")) + len(turn["assistant"].encode("utf-8"))
+        if size > budget:
+            break
+        kept.append(turn)
+        budget -= size
+    return list(reversed(kept))
+
+
 class Dashboard(Gtk.Window):
     def __init__(self):
         super().__init__(title="Agent V — Trung tâm quản lý")
@@ -302,17 +314,40 @@ class Dashboard(Gtk.Window):
 
         assistant = self.page(stack, "assistant", "Trợ lý AI")
         self.label(assistant, "Dùng model GPT đã chọn. Nội dung gửi tới GPT khi bạn xác nhận; không gửi toàn bộ lịch sử, không cấp quyền thực thi lệnh. Dừng service trước để tránh tranh chấp phiên đăng nhập.")
-        self.ai_prompt = Gtk.Entry(placeholder_text="Nhập câu hỏi hoặc yêu cầu giám sát")
-        assistant.pack_start(self.ai_prompt, False, False, 0)
+        self.ai_turns = []
+        self.ai_last_prompt = ""
+        self.ai_prompt = Gtk.TextView()
+        self.ai_prompt.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.ai_prompt.set_size_request(-1, 100)
+        prompt_scroll = Gtk.ScrolledWindow()
+        prompt_scroll.set_size_request(-1, 120)
+        prompt_scroll.add(self.ai_prompt)
+        assistant.pack_start(prompt_scroll, False, False, 0)
+        self.ai_count = Gtk.Label(label="0 / 8192 byte", xalign=0)
+        assistant.pack_start(self.ai_count, False, False, 0)
+        self.ai_prompt.get_buffer().connect("changed", self.update_ai_count)
+        self.ai_context = Gtk.CheckButton(label="Gửi lại tối đa 4 lượt hỏi–đáp trong phiên này")
+        self.ai_context.set_active(False)
+        assistant.pack_start(self.ai_context, False, False, 0)
+        self.label(assistant, "Ngữ cảnh chỉ nằm trong RAM của GUI; không lưu tự động. Mỗi lần gửi đều cần xác nhận.")
         self.ai_output = Gtk.Label(label="Chưa có phản hồi", xalign=0)
         self.ai_output.set_line_wrap(True)
         self.ai_output.set_selectable(True)
-        assistant.pack_start(self.ai_output, False, False, 0)
+        result_scroll = Gtk.ScrolledWindow()
+        result_scroll.set_size_request(-1, 200)
+        result_scroll.add(self.ai_output)
+        assistant.pack_start(result_scroll, False, False, 0)
+        self.ai_aux_output = Gtk.Label(label="Chưa có kết quả phân tích.", xalign=0)
+        self.ai_aux_output.set_line_wrap(True)
+        self.ai_aux_output.set_selectable(True)
+        assistant.pack_start(self.ai_aux_output, False, False, 0)
         self.button(assistant, "Hỏi GPT", lambda: self.ask_local_ai("--gpt-chat"))
+        self.button(assistant, "Xem lại ngữ cảnh được phép gửi", self.preview_ai_context)
+        self.button(assistant, "Nạp lại câu hỏi gần nhất", self.restore_ai_prompt)
         self.button(assistant, "Xem trước kế hoạch Native Function Calling", lambda: self.ask_local_ai("--gpt-tool-preview"))
         self.button(assistant, "GPT tóm tắt chỉ số được phép", lambda: self.ask_local_ai("--gpt-health-summary"))
         self.button(assistant, "GPT tóm tắt thống kê hội thoại", lambda: self.ask_local_ai("--gpt-history-summary"))
-        self.button(assistant, "Xóa nội dung phiên hỏi AI", lambda: (self.ai_prompt.set_text(""), self.ai_output.set_text("Đã xóa nội dung hiển thị.")))
+        self.button(assistant, "Bắt đầu phiên AI mới", self.clear_ai_session)
 
         integrations = self.page(stack, "integrations", "Tích hợp")
         self.label(integrations, "Tự phát hiện CLI trong PATH, thư mục người dùng và NVM. Desktop apps lấy từ danh mục GNOME.")
@@ -1531,23 +1566,80 @@ class Dashboard(Gtk.Window):
                 GLib.idle_add(self.finish, False, "Không đọc được quyền.", self.permission_list, None, None)
         threading.Thread(target=worker, daemon=True).start()
 
+    def ai_prompt_text(self):
+        buffer = self.ai_prompt.get_buffer()
+        return buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False).strip()
+
+    def update_ai_count(self, *_):
+        self.ai_count.set_text(str(len(self.ai_prompt_text().encode("utf-8"))) + " / 8192 byte")
+
+    def preview_ai_context(self):
+        if not self.ai_context.get_active():
+            self.ai_aux_output.set_text("Ngữ cảnh đang tắt. Chỉ gửi câu hỏi hiện tại.")
+            return
+        history = bounded_chat_history(self.ai_turns, self.ai_prompt_text())
+        self.ai_aux_output.set_text("\n\n".join("Bạn: " + t["user"] + "\nGPT: " + t["assistant"] for t in history) or "Chưa có ngữ cảnh.")
+
+    def restore_ai_prompt(self):
+        self.ai_prompt.get_buffer().set_text(self.ai_last_prompt)
+
+    def clear_ai_session(self):
+        if self.busy:
+            return
+        self.ai_turns.clear()
+        self.ai_last_prompt = ""
+        self.ai_prompt.get_buffer().set_text("")
+        self.ai_output.set_text("Phiên mới; ngữ cảnh cũ đã bỏ khỏi phiên GUI.")
+        self.ai_aux_output.set_text("")
+        self.ai_context.set_active(False)
+
+    def receive_ai_reply(self, ok, message, prompt, command):
+        if self.closing:
+            return False
+        self.set_busy(False)
+        if command in ("--gpt-chat", "--gpt-chat-context"):
+            if ok:
+                self.ai_turns.append({"user": prompt, "assistant": message})
+                self.ai_turns = self.ai_turns[-4:]
+                self.ai_output.set_text("\n\n".join("Bạn: " + t["user"] + "\nGPT: " + t["assistant"] for t in self.ai_turns))
+            else:
+                self.ai_aux_output.set_text(message)
+        else:
+            self.ai_aux_output.set_text(message)
+        self.notice.set_text("Hoàn thành." if ok else "GPT chưa trả kết quả hợp lệ.")
+        return False
+
     def ask_local_ai(self, command):
         if self.busy:
             return
-        prompt = self.ai_prompt.get_text().strip()
+        prompt = self.ai_prompt_text()
         model = self.model_entry.get_text().strip()
         if not model or (command in ("--gpt-chat", "--gpt-tool-preview") and not prompt):
             self.notice.set_text("Chọn model và nhập yêu cầu phù hợp.")
             return
+        limit = 2048 if command == "--gpt-tool-preview" else 8192
+        if command in ("--gpt-chat", "--gpt-tool-preview") and len(prompt.encode("utf-8")) > limit:
+            self.notice.set_text("Nội dung vượt giới hạn " + str(limit) + " byte.")
+            return
+        payload = prompt
         detail = {"--gpt-chat": "Gửi câu hỏi đã nhập tới GPT?",
                   "--gpt-tool-preview": "Gửi yêu cầu tới GPT để xem trước kế hoạch? Không chạy công cụ.",
                   "--gpt-health-summary": "Gửi chỉ số giám sát được phép tới GPT?",
                   "--gpt-history-summary": "Gửi thống kê số lượt theo công cụ tới GPT? Không gửi nội dung hội thoại."}[command]
+        if command == "--gpt-chat" and self.ai_context.get_active():
+            history = bounded_chat_history(self.ai_turns, prompt)
+            detail = "Gửi câu hỏi hiện tại cùng " + str(len(history)) + " lượt hỏi–đáp trước tới GPT?"
+            payload = json.dumps({"prompt": prompt, "history": history}, ensure_ascii=False)
+            command = "--gpt-chat-context"
+        if command in ("--gpt-health-summary", "--gpt-history-summary"):
+            payload = ""
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text=detail)
         response = dialog.run()
         dialog.destroy()
         if response != Gtk.ResponseType.YES:
             return
+        if command in ("--gpt-chat", "--gpt-chat-context"):
+            self.ai_last_prompt = prompt
         self.set_busy(True)
         def worker():
             try:
@@ -1557,11 +1649,11 @@ class Dashboard(Gtk.Window):
                     return
                 env = os.environ.copy()
                 env["AGENT_V_GPT_MODEL"] = model
-                result = subprocess.run([AGENT, command], input=prompt, capture_output=True, text=True, env=env, timeout=90)
+                result = subprocess.run([AGENT, command], input=payload, capture_output=True, text=True, env=env, timeout=90)
                 message = result.stdout.strip() if result.returncode == 0 else "GPT chưa trả kết quả hợp lệ. Kiểm tra model, phiên đăng nhập và hỗ trợ API."
-                GLib.idle_add(self.finish, result.returncode == 0, message, self.ai_output, None, None)
+                GLib.idle_add(self.receive_ai_reply, result.returncode == 0, message[:16384], prompt, command)
             except (OSError, subprocess.SubprocessError):
-                GLib.idle_add(self.finish, False, "Không kết nối được GPT.", self.ai_output, None, None)
+                GLib.idle_add(self.receive_ai_reply, False, "Không kết nối được GPT.", prompt, command)
         threading.Thread(target=worker, daemon=True).start()
 
     def gpt_action(self, command):
