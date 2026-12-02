@@ -3,7 +3,7 @@ pub enum Intent {
     Help, Status, Memory, Cpu, Battery, Uptime, Temperature, Load, Swap, Unknown,
 }
 
-pub const HELP: &str = "Agent V — giám sát laptop\n/status — Tổng quan\n/ram — RAM\n/cpu — CPU\n/battery — Pin\n/uptime — Thời gian hoạt động\n/temp — Nhiệt độ CPU\n/load — Tải hệ thống\n/swap — Bộ nhớ swap\n/help — Trợ giúp\nCó thể dùng: kiểm tra lại (trong 5 phút), hoặc nhắn: kiểm tra máy, máy còn bao nhiêu pin, kiểm tra ram.";
+pub const HELP: &str = "Agent V — giám sát laptop\n/status — Tổng quan\n/ram — RAM\n/cpu — CPU\n/battery — Pin\n/uptime — Thời gian hoạt động\n/temp — Nhiệt độ CPU\n/load — Tải hệ thống\n/swap — Bộ nhớ swap\n/help — Trợ giúp\nCó thể dùng: kiểm tra lại (trong 24 giờ nếu bật lịch sử), hoặc nhắn: kiểm tra máy, máy còn bao nhiêu pin, kiểm tra ram.";
 
 pub fn parse(text: &str) -> Intent {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
@@ -22,6 +22,10 @@ pub fn parse(text: &str) -> Intent {
     }
 }
 
+pub fn recall_request(text:&str)->bool{
+    let normalized=text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    matches!(normalized.trim_end_matches(['?','.','!']),"kiểm tra lại"|"xem lại chỉ số"|"cập nhật lại chỉ số"|"check again"|"refresh metrics")
+}
 // Only accept explicitly bounded monitoring requests; no substring matching.
 pub fn local_plan(text:&str)->Vec<Intent>{
     let direct=parse(text);
@@ -62,6 +66,13 @@ mod tests {
         assert_eq!(local_plan("kiểm tra CPU và RAM"),vec![Intent::Cpu,Intent::Memory]);
         assert_eq!(local_plan("show battery, temperature and uptime"),vec![Intent::Battery,Intent::Temperature,Intent::Uptime]);
         for s in ["đừng kiểm tra cpu","check cpu and run shell","check cpu,cpu","check cpu,ram,swap,battery","xem cpu; id"]{assert!(local_plan(s).is_empty());}
+    }
+    #[test]
+    fn explicit_recall_only(){
+        assert!(recall_request(" KIỂM TRA   LẠI? "));
+        assert!(recall_request("check again"));
+        assert!(!recall_request("đừng kiểm tra lại"));
+        assert!(!recall_request("check again and run shell"));
     }
     #[test]
     fn unknown_never_becomes_action() {

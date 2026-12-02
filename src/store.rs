@@ -257,12 +257,11 @@ pub async fn worker(){
 }
 pub fn detailed_response()->bool{open().and_then(|db|setting(&db,"detailed_response")).unwrap_or(0)==1}
 pub fn persistent_recall(text:&str)->Option<Vec<Intent>>{
- let text=text.trim().trim_end_matches(['?','.','!']).to_lowercase();
- if !matches!(text.as_str(),"kiểm tra lại"|"xem lại chỉ số"|"cập nhật lại chỉ số"|"check again"|"refresh metrics"){return None;}
+ if !crate::intent::recall_request(text){return None;}
  let db=open().ok()?;
  if setting(&db,"memory_enabled").ok()?!=1{return None;}
- let plan:String=db.query_row("SELECT plan FROM observations WHERE delivered=1 AND at>=?1 ORDER BY id DESC LIMIT 1",[now()-86400],|r|r.get(0)).ok()?;
- let plan=engine::plan(&plan);if plan.is_empty(){None}else{Some(plan)}
+ let plan:String=db.query_row("SELECT plan FROM observations WHERE delivered=1 AND at>=?1 AND at<=?2 AND plan!='HELP' ORDER BY id DESC LIMIT 1",params![now()-86400,now()],|r|r.get(0)).ok()?;
+ let plan=engine::plan(&plan);if plan.is_empty()||!allowed(&db,&plan).ok()?{None}else{Some(plan)}
 }
 // Only explicit opt-in accepted monitoring requests are stored. Never sent to GPT.
 pub fn transcript(request:&str,reply:&str,items:&[Intent]){
@@ -279,9 +278,18 @@ pub fn transcript(request:&str,reply:&str,items:&[Intent]){
 }
 fn conversation(db:&Connection,query:&str)->Result<String>{
  if query.chars().count()>128{return Err("Tìm kiếm quá dài".into());}
- let mut q=db.prepare("SELECT at,request,reply,plan FROM conversation WHERE ?1='' OR instr(lower(request),lower(?1))>0 OR instr(lower(plan),lower(?1))>0 ORDER BY id DESC LIMIT 20")?;
- let rows=q.query_map([query],|r|Ok(serde_json::json!({"at":r.get::<_,i64>(0)?,"request":r.get::<_,String>(1)?,"reply":r.get::<_,String>(2)?,"plan":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
- Ok(serde_json::to_string(&rows)?)
+ let query=query.trim().to_lowercase();
+ // SQLite lower() is ASCII-only by default; use Rust Unicode lowercase on bounded local records.
+ let mut q=db.prepare("SELECT at,request,reply,plan FROM conversation ORDER BY id DESC LIMIT 500")?;
+ let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
+ let mut result=Vec::new();
+ for row in rows{
+  let (at,request,reply,plan)=row?;
+  if !query.is_empty()&&!request.to_lowercase().contains(&query)&&!plan.to_lowercase().contains(&query){continue;}
+  result.push(serde_json::json!({"at":at,"request":request,"reply":reply,"plan":plan}));
+  if result.len()==20{break;}
+ }
+ Ok(serde_json::to_string(&result)?)
 }
 pub async fn ai_health_summary()->Result<String>{
  let db=open()?;
@@ -386,7 +394,8 @@ fn export(db:&Connection,backup:bool)->Result<PathBuf>{
   else{
    let mut q=db.prepare("SELECT at,plan,delivered FROM observations ORDER BY id DESC LIMIT 2000")?;
    let metadata=q.query_map([],|r|Ok(serde_json::json!({"at":r.get::<_,i64>(0)?,"plan":r.get::<_,String>(1)?,"delivered":r.get::<_,i64>(2)?==1})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-   let data=serde_json::json!({"schema_version":1,"exported_at":now(),"jobs":jobs(db,2100)?,"history_summary":history(db)?,"observations":metadata,"schedules":schedules(db)?,"includes_conversation_text":false});file.write_all(&serde_json::to_vec_pretty(&data)?)?;file.sync_all()?;
+   let resources=crate::metrics::export_metadata(db)?;
+   let data=serde_json::json!({"schema_version":2,"exported_at":now(),"jobs":jobs(db,2100)?,"history_summary":history(db)?,"observations":metadata,"schedules":schedules(db)?,"resources":resources,"includes_conversation_text":false});file.write_all(&serde_json::to_vec_pretty(&data)?)?;file.sync_all()?;
   }
   Ok(())
  })();
@@ -441,6 +450,7 @@ pub fn command(args:&[String])->Result<String>{
    let (plan,priority,attempts):(String,i64,i64)=db.query_row("SELECT plan,priority,max_attempts FROM jobs WHERE id=?1 AND state='FAILED'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
    Ok(format!("Đã tạo tác vụ retry: {}",enqueue(&mut db,&plan,0,priority,attempts)?))
   }
+  ["--schedule-json"]=>Ok(serde_json::to_string(&schedules(&db)?)?),
   ["--schedule-list"]=>{let rows=schedules(&db)?;Ok(if rows.is_empty(){"Chưa có lịch định kỳ".into()}else{rows.into_iter().map(|s|format!("{} | {} | mỗi {} giây | next {} | ưu tiên {} | {}",s.id,s.plan,s.interval_seconds,s.next_due,s.priority,if s.paused{"PAUSED"}else{"ACTIVE"})).collect::<Vec<_>>().join("\n")})}
   ["--schedule-add",plan,interval,priority,attempts]=>Ok(format!("Đã tạo lịch: {}",add_schedule(&mut db,plan,interval.parse()?,priority.parse()?,attempts.parse()?)?)),
   ["--schedule-pause",id]=>{schedule_pause(&mut db,id,true)?;Ok("Đã tạm dừng lịch; tác vụ đã tạo không thay đổi.".into())}
@@ -575,6 +585,12 @@ mod tests{
  #[test]fn backup_names_are_bounded(){
   assert!(backup_name(&format!("backup-{}.sqlite3",uuid::Uuid::new_v4())));
   assert!(!backup_name("../backup.sqlite3"));assert!(!backup_name("backup-other.sqlite3"));
+ }
+ #[test]fn unicode_conversation_search(){
+  let c=db();c.execute("INSERT INTO conversation(at,request,reply,plan) VALUES(?1,'KIỂM TRA NHIỆT ĐỘ','ok','TEMP')",[now()]).unwrap();
+  assert!(conversation(&c,"kiểm tra nhiệt độ").unwrap().contains("TEMP"));
+  assert!(conversation(&c,"NHIỆT ĐỘ").unwrap().contains("TEMP"));
+  assert_eq!(conversation(&c,"pin").unwrap(),"[]");
  }
  #[test]fn delayed_jobs_not_claimed(){
   let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());

@@ -96,6 +96,8 @@ jobs:
           target/debug/agent-v --backup-check "$backup"
           target/debug/agent-v --read-local "check cpu and ram"
           target/debug/agent-v --data-check
+      - name: Local MCP integration test
+        run: python3 scripts/test-mcp-local.py
       - name: Release build
         if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed
         env:

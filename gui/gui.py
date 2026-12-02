@@ -382,6 +382,15 @@ class Dashboard(Gtk.Window):
         self.task_result.set_selectable(True)
         self.task_result.set_line_wrap(True)
         tasks.pack_start(self.task_result, False, False, 0)
+        self.queue_filter = Gtk.ComboBoxText()
+        for value in ("ALL", "QUEUED", "RUNNING", "PAUSED", "DONE", "FAILED", "CANCELLED"):
+            self.queue_filter.append_text(value)
+        self.queue_filter.set_active(0)
+        tasks.pack_start(self.queue_filter, False, False, 0)
+        self.queue_filter.connect("changed", lambda *_: self.refresh_queue())
+        self.queue_select = Gtk.ComboBoxText()
+        tasks.pack_start(self.queue_select, False, False, 0)
+        self.queue_select.connect("changed", self.select_task_id)
         self.queue_live = Gtk.Label(label="Chưa tải hàng đợi", xalign=0)
         self.queue_live.set_line_wrap(True)
         self.queue_live.set_selectable(True)
@@ -428,6 +437,10 @@ class Dashboard(Gtk.Window):
         self.schedule_interval.set_value(3600)
         tasks.pack_start(self.schedule_interval, False, False, 0)
         self.button(tasks, "Tạo lịch định kỳ", lambda: self.run([AGENT, "--schedule-add", self.queue_plan.get_active_text(), str(self.schedule_interval.get_value_as_int()), str(self.queue_priority.get_value_as_int()), "2"], output=self.task_result))
+        self.schedule_select = Gtk.ComboBoxText()
+        tasks.pack_start(self.schedule_select, False, False, 0)
+        self.schedule_select.connect("changed", self.select_task_id)
+        self.button(tasks, "Chọn lịch theo danh sách", lambda: self.load_selector("--schedule-json", self.schedule_select, "schedule"))
         self.button(tasks, "Danh sách lịch định kỳ", lambda: self.run([AGENT, "--schedule-list"], output=self.task_result))
         self.button(tasks, "Tạm dừng lịch theo ID", lambda: self.run([AGENT, "--schedule-pause", self.task_id.get_text().strip()], output=self.task_result))
         self.button(tasks, "Tiếp tục lịch theo ID", lambda: self.run([AGENT, "--schedule-resume", self.task_id.get_text().strip()], output=self.task_result))
@@ -446,6 +459,10 @@ class Dashboard(Gtk.Window):
         self.button(data, "Trạng thái bộ nhớ", lambda: self.run([AGENT, "--memory-status"], output=self.data_result))
         self.button(data, "Nhập lịch sử JSON cũ", lambda: self.run([AGENT, "--data-import-legacy"], output=self.data_result))
         self.button(data, "Xem lịch sử đã nhập", lambda: self.run([AGENT, "--legacy-history"], output=self.data_result))
+        self.backup_select = Gtk.ComboBoxText()
+        data.pack_start(self.backup_select, False, False, 0)
+        self.backup_select.connect("changed", self.select_backup_name)
+        self.button(data, "Chọn backup theo danh sách", lambda: self.load_selector("--backup-list", self.backup_select, "backup"))
         self.backup_name = Gtk.Entry(placeholder_text="backup-UUID.sqlite3")
         data.pack_start(self.backup_name, False, False, 0)
         self.button(data, "Kiểm tra backup đã chọn", lambda: self.run([AGENT, "--backup-check", self.backup_name.get_text().strip()], output=self.data_result))
@@ -810,6 +827,45 @@ class Dashboard(Gtk.Window):
         support = "file" if app.supports_files() else ("URI" if app.supports_uris() else "không khai báo")
         self.app_detail.set_text(app.get_display_name() + " | Desktop ID: " + (app.get_id() or "không rõ") + "\n" + (app.get_description() or "Không có mô tả")[:250] + "\nWorkspace: " + support + " | Chưa xác minh API điều phối.")
 
+    def select_task_id(self, widget):
+        value = widget.get_active_id()
+        if value:
+            self.task_id.set_text(value)
+
+    def select_backup_name(self, widget):
+        value = widget.get_active_id()
+        if value:
+            self.backup_name.set_text(value)
+
+    def load_selector(self, command, widget, kind):
+        if self.busy:
+            return
+        self.set_busy(True)
+        def worker():
+            try:
+                rows = json.loads(subprocess.check_output([AGENT, command], text=True, timeout=5, stderr=subprocess.DEVNULL))
+                GLib.idle_add(self.fill_selector, widget, kind, rows)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                GLib.idle_add(self.fill_selector, widget, kind, None)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def fill_selector(self, widget, kind, rows):
+        if self.closing:
+            return False
+        self.set_busy(False)
+        if rows is None:
+            self.notice.set_text("Không đọc được danh sách.")
+            return False
+        widget.remove_all()
+        for row in rows:
+            if kind == "backup":
+                name = row["name"]
+                widget.append(name, name + " | " + str(round(row["bytes"]/1024,1)) + " KiB")
+            else:
+                widget.append(row["id"], row["plan"] + " | " + ("PAUSED" if row["paused"] else "ACTIVE") + " | " + row["id"][:8])
+        self.notice.set_text("Chọn một bản ghi trong danh sách." if rows else "Danh sách trống.")
+        return False
+
     def refresh_queue(self):
         if self.closing or self.queue_poll_busy:
             return
@@ -817,17 +873,28 @@ class Dashboard(Gtk.Window):
         def worker():
             try:
                 rows = json.loads(subprocess.check_output([AGENT, "--queue-json"], text=True, timeout=5, stderr=subprocess.DEVNULL))
-                lines = [row["id"][:8] + " | " + row["plan"] + " | " + row["state"] + " | " + str(row["progress"]) + "% | P" + str(row["priority"]) for row in rows]
-                result = "\n".join(lines[:30]) or "Hàng đợi trống."
             except (OSError, ValueError, subprocess.SubprocessError):
-                result = "Không đọc được hàng đợi."
-            GLib.idle_add(self.receive_queue, result)
+                rows = None
+            GLib.idle_add(self.receive_queue, rows)
         threading.Thread(target=worker, daemon=True).start()
 
-    def receive_queue(self, result):
+    def receive_queue(self, rows):
         self.queue_poll_busy = False
-        if not self.closing:
-            self.queue_live.set_text(result)
+        if self.closing:
+            return False
+        if rows is None:
+            self.queue_live.set_text("Không đọc được hàng đợi.")
+            return False
+        state = self.queue_filter.get_active_text()
+        rows = [row for row in rows if state == "ALL" or row["state"] == state]
+        selected = self.queue_select.get_active_id()
+        self.queue_select.remove_all()
+        for row in rows:
+            self.queue_select.append(row["id"], row["id"][:8] + " | " + row["plan"] + " | " + row["state"])
+        if selected and any(row["id"] == selected for row in rows):
+            self.queue_select.set_active_id(selected)
+        lines = [row["id"][:8] + " | " + row["plan"] + " | " + row["state"] + " | " + str(row["progress"]) + "% | P" + str(row["priority"]) for row in rows]
+        self.queue_live.set_text("\n".join(lines[:30]) or "Không có tác vụ phù hợp.")
         return False
 
     def poll_queue(self):
@@ -992,7 +1059,11 @@ class Dashboard(Gtk.Window):
         if last_sample is None or time.time() - last_sample > 150:
             self.resource_alerts.set_text("Cảnh báo: dữ liệu service chưa có hoặc đã cũ.")
         else:
-            self.resource_alerts.set_text("Cảnh báo service: " + (", ".join(names.get(a["kind"], a["kind"]) for a in alerts) if alerts else "Không có cảnh báo đang ghi nhận"))
+            stale = history.get("stale_sensors", [])
+            message = "Cảnh báo service: " + (", ".join(names.get(a["kind"], a["kind"]) for a in alerts) if alerts else "Không có cảnh báo đang ghi nhận")
+            if stale:
+                message += "\nCảm biến chưa có dữ liệu mới: " + ", ".join(stale)
+            self.resource_alerts.set_text(message)
         points = history.get("history", [])
         self.chart_points = points
         self.chart.queue_draw()
