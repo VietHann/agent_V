@@ -60,6 +60,7 @@ pub fn permitted(items:&[Intent])->bool{open().and_then(|db|allowed(&db,items)).
 fn setting(db:&Connection,key:&str)->Result<i64>{Ok(db.query_row("SELECT value FROM settings WHERE key=?1",[key],|r|r.get(0))?)}
 fn prune(db:&Connection)->Result<()>{
  db.execute("DELETE FROM imported_history WHERE at<?1",[now()-setting(db,"retention_days")?.clamp(1,365)*86400])?;
+ db.execute("DELETE FROM imported_history WHERE id IN (SELECT id FROM imported_history ORDER BY at DESC,id LIMIT -1 OFFSET 2000)",[])?;
  let cutoff=now()-setting(db,"retention_days")?.clamp(1,365)*86400;
  db.execute("DELETE FROM jobs WHERE state IN ('DONE','FAILED','CANCELLED') AND updated<?1 AND id NOT IN (SELECT parent FROM job_control WHERE parent IS NOT NULL)",[cutoff])?;
  db.execute("DELETE FROM observations WHERE at<?1",[cutoff])?;
@@ -277,7 +278,7 @@ fn import_legacy(db:&mut Connection,path:&Path)->Result<usize>{
   if at<now()-setting(&tx,"retention_days")?.clamp(1,365)*86400{continue;}
   count+=tx.execute("INSERT OR IGNORE INTO imported_history VALUES(?1,?2,?3,?4)",params![id,encode(&items),status,at])?;
  }
- tx.commit()?;Ok(count)
+ prune(&tx)?;tx.commit()?;Ok(count)
 }
 // Restore only validated historical metadata from a local backup. Never restore jobs,
 // permissions, settings, conversation text or runnable state.
@@ -322,7 +323,7 @@ pub fn command(args:&[String])->Result<String>{
    Ok(serde_json::to_string(&events)?)
   }
   ["--task-progress",id]=>{
-   let (state,paused,progress,parent):(String,i64,i64,Option<String>)=db.query_row("SELECT j.state,coalesce(c.paused,0),coalesce(c.progress,0),c.parent FROM jobs j LEFT JOIN job_control c ON c.id=j.id WHERE j.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+   let (state,paused,progress,parent):(String,i64,i64,Option<String>)=db.query_row("SELECT j.state,coalesce(c.paused,0),coalesce(c.progress,CASE WHEN j.state='DONE' THEN 100 ELSE 0 END),c.parent FROM jobs j LEFT JOIN job_control c ON c.id=j.id WHERE j.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
    Ok(format!("{} | {}% | {} | phụ thuộc: {}",if paused==1&&state=="QUEUED"{"PAUSED"}else{&state},progress, id,parent.as_deref().unwrap_or("không")))
   }
   ["--task-after",plan,parent,priority]=>Ok(format!("Đã tạo tác vụ phụ thuộc: {}",dependency(&mut db,plan,parent,priority.parse()?)?)),
@@ -412,6 +413,29 @@ mod tests{
   let x=enqueue(&mut c,"TEMP",0,5,2).unwrap();let second=claim(&mut c,now()).unwrap().unwrap();assert_eq!(second.id,x);
   assert!(claim(&mut c,now()).unwrap().is_none());
   complete(&c,&first,true,"ok",false).unwrap();assert_eq!(claim(&mut c,now()).unwrap().unwrap().id,b);
+ }
+ #[test]fn failed_parent_cancels_child(){
+  let mut c=db();let a=enqueue(&mut c,"CPU",0,5,1).unwrap();
+  let b=dependency(&mut c,"RAM",&a,5).unwrap();let j=claim(&mut c,now()).unwrap().unwrap();
+  complete(&c,&j,false,"error",false).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());
+  assert_eq!(c.query_row("SELECT state FROM jobs WHERE id=?1",[b],|r|r.get::<_,String>(0)).unwrap(),"CANCELLED");
+ }
+ #[test]fn legacy_import_is_idempotent_and_never_queues(){
+  let p=std::env::temp_dir().join(format!("agent-v-legacy-{}.json",uuid::Uuid::new_v4()));
+  let data=serde_json::json!({"records":[{"id":uuid::Uuid::new_v4().to_string(),"tools":["CPU"],"status":"COMPLETED","started":now()},{"id":uuid::Uuid::new_v4().to_string(),"tools":["EXEC"],"status":"COMPLETED","started":now()}]});
+  let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&p).unwrap();
+  file.write_all(data.to_string().as_bytes()).unwrap();drop(file);
+  let mut c=db();assert_eq!(import_legacy(&mut c,&p).unwrap(),1);assert_eq!(import_legacy(&mut c,&p).unwrap(),0);
+  assert!(jobs(&c,20).unwrap().is_empty());fs::remove_file(p).unwrap();
+ }
+ #[test]fn restore_only_imports_valid_metadata(){
+  let p=std::env::temp_dir().join(format!("agent-v-restore-{}.sqlite3",uuid::Uuid::new_v4()));
+  fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&p).unwrap();
+  {let source=Connection::open(&p).unwrap();source.execute_batch(SCHEMA).unwrap();
+   source.execute("INSERT INTO observations(at,plan,delivered) VALUES(?1,'RAM',1),(?1,'EXEC',1)",[now()]).unwrap();
+   source.execute("INSERT INTO policy VALUES('CPU',0)",[]).unwrap();}
+  let mut c=db();assert_eq!(restore_history(&mut c,&p).unwrap(),1);assert_eq!(restore_history(&mut c,&p).unwrap(),0);
+  assert!(allowed(&c,&[Intent::Cpu]).unwrap());assert!(jobs(&c,20).unwrap().is_empty());fs::remove_file(p).unwrap();
  }
  #[test]fn delayed_jobs_not_claimed(){
   let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());
