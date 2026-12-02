@@ -441,7 +441,7 @@ fn backup_name(name:&str)->bool{
 fn backup_file(name:&str)->Result<PathBuf>{
  if !backup_name(name){return Err("Tên backup không hợp lệ".into());}
  let p=private_dir()?.join(name);let m=fs::symlink_metadata(&p)?;
- if !m.is_file()||m.permissions().mode()&0o077!=0||m.len()>32*1024*1024{return Err("Backup không hợp lệ".into());}Ok(p)
+ if !m.is_file()||m.permissions().mode()&0o077!=0||m.uid()!=unsafe{libc::geteuid()}||m.len()>32*1024*1024{return Err("Backup không hợp lệ".into());}Ok(p)
 }
 fn backup_list()->Result<String>{
  let mut rows=Vec::new();
@@ -449,7 +449,7 @@ fn backup_list()->Result<String>{
   let name=entry.file_name().to_string_lossy().into_owned();
   if !backup_name(&name){continue;}
   let Ok(m)=fs::symlink_metadata(entry.path())else{continue;};
-  if m.is_file()&&m.permissions().mode()&0o077==0{
+  if m.is_file()&&m.permissions().mode()&0o077==0&&m.uid()==unsafe{libc::geteuid()}{
    let modified=m.modified().ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|t|t.as_secs()).unwrap_or(0);
    rows.push((modified,name,m.len()));
   }
@@ -470,12 +470,22 @@ fn export(db:&Connection,backup:bool)->Result<PathBuf>{
  let path=dir.join(format!("{}-{}.{}",if backup{"backup"}else{"export"},uuid::Uuid::new_v4(),if backup{"sqlite3"}else{"json"}));
  let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path)?;
  let result=(||->Result<()>{
-  if backup{drop(file);db.execute("VACUUM INTO ?1",[path.to_str().ok_or("Đường dẫn không hợp lệ")?])?;}
+  if backup{drop(file);db.execute("VACUUM INTO ?1",[path.to_str().ok_or("Đường dẫn không hợp lệ")?])?;
+   let verified=Connection::open_with_flags(&path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+   verified.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+   let check:String=verified.query_row("PRAGMA quick_check(1)",[],|r|r.get(0))?;
+   if check!="ok"{return Err("Backup vừa tạo không vượt qua kiểm tra SQLite".into());}
+   drop(verified);fs::File::open(&path)?.sync_all()?;
+  }
   else{
-   let mut q=db.prepare("SELECT at,plan,delivered FROM observations ORDER BY id DESC LIMIT 2000")?;
+   let tx=db.unchecked_transaction()?;
+   let mut q=tx.prepare("SELECT at,plan,delivered FROM observations ORDER BY id DESC LIMIT 2000")?;
    let metadata=q.query_map([],|r|Ok(serde_json::json!({"at":r.get::<_,i64>(0)?,"plan":r.get::<_,String>(1)?,"delivered":r.get::<_,i64>(2)?==1})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-   let resources=crate::metrics::export_metadata(db)?;
-   let data=serde_json::json!({"schema_version":2,"exported_at":now(),"jobs":jobs(db,2100)?,"history_summary":history(db)?,"observations":metadata,"schedules":schedules(db)?,"resources":resources,"includes_conversation_text":false});file.write_all(&serde_json::to_vec_pretty(&data)?)?;file.sync_all()?;
+   drop(q);
+   let resources=crate::metrics::export_metadata(&tx)?;
+   let data=serde_json::json!({"schema_version":2,"exported_at":now(),"jobs":jobs(&tx,2100)?,"history_summary":history(&tx)?,"observations":metadata,"schedules":schedules(&tx)?,"resources":resources,"includes_conversation_text":false});
+   tx.commit()?;
+   file.write_all(&serde_json::to_vec_pretty(&data)?)?;file.sync_all()?;
   }
   Ok(())
  })();
@@ -518,10 +528,9 @@ pub fn command(args:&[String])->Result<String>{
    Ok(if rows.is_empty(){"Chưa có lịch sử nhập".into()}else{rows.join("\n")})
   }
   ["--data-restore-history",name]=>{
-   let id=name.strip_prefix("backup-").and_then(|v|v.strip_suffix(".sqlite3")).ok_or("Tên backup không hợp lệ")?;
-   uuid::Uuid::parse_str(id)?;
-   if id.len()!=36{return Err("Tên backup không hợp lệ".into());}
-   Ok(format!("Đã nhập {} bản ghi metadata từ backup",restore_history(&mut db,&private_dir()?.join(name))?))
+   let path=backup_file(name)?;
+   check_backup(name)?;
+   Ok(format!("Đã nhập {} bản ghi metadata từ backup",restore_history(&mut db,&path)?))
   }
   ["--queue"]=>{let rows=jobs(&db,20)?;Ok(if rows.is_empty(){"Hàng đợi trống".into()}else{rows.into_iter().map(|j|format!("{} | {} | {} | ưu tiên {} | {}/{} | due {}\n{}",j.id,j.plan,j.state,j.priority,j.attempts,j.max_attempts,j.due,j.result)).collect::<Vec<_>>().join("\n")})}
   ["--task-add",plan,delay,priority,attempts]=>Ok(format!("Đã đưa vào hàng đợi: {}",enqueue(&mut db,plan,delay.parse()?,priority.parse()?,attempts.parse()?)?)),
@@ -567,14 +576,18 @@ pub fn command(args:&[String])->Result<String>{
   ["--conversation-clear"]=>{db.execute("DELETE FROM conversation",[])?;Ok("Đã xóa hội thoại cục bộ; backup cũ không đổi".into())}
   ["--memory",mode] if matches!(*mode,"on"|"off")=>{db.execute("UPDATE settings SET value=?1 WHERE key='memory_enabled'",[(*mode=="on") as i64])?;Ok("Đã cập nhật lưu lịch sử metadata".into())}
   ["--memory-clear"]=>{let tx=db.transaction()?;tx.execute("DELETE FROM observations",[])?;tx.execute("DELETE FROM conversation",[])?;tx.commit()?;Ok("Đã xóa lịch sử metadata và hội thoại".into())}
-  ["--data-prune",days]=>{let days:i64=days.parse()?;if !(1..=365).contains(&days){return Err("Retention 1–365 ngày".into());}db.execute("UPDATE settings SET value=?1 WHERE key='retention_days'",[days])?;prune(&db)?;Ok("Đã cập nhật retention và dọn dữ liệu hết hạn".into())}
+  ["--data-prune",days]=>{let days:i64=days.parse()?;if !(1..=365).contains(&days){return Err("Retention 1–365 ngày".into());}let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;tx.execute("UPDATE settings SET value=?1 WHERE key='retention_days'",[days])?;prune(&tx)?;tx.commit()?;Ok("Đã cập nhật retention và dọn dữ liệu hết hạn".into())}
   ["--data-export"]=>Ok(format!("Đã xuất dữ liệu cục bộ: {}",export(&db,false)?.display())),
   ["--data-inventory"]=>{
    let mut counts=Vec::new();
    for (label,sql) in [("jobs","SELECT count(*) FROM jobs"),("schedules","SELECT count(*) FROM schedules"),("metadata","SELECT count(*) FROM observations"),("conversations","SELECT count(*) FROM conversation"),("legacy","SELECT count(*) FROM imported_history")]{
     let count:i64=db.query_row(sql,[],|r|r.get(0))?;counts.push(serde_json::json!({"kind":label,"count":count}));
    }
-   Ok(serde_json::json!({"records":counts,"database_bytes":fs::metadata(private_dir()?.join("agent-v.sqlite3"))?.len(),"retention_days":setting(&db,"retention_days")?}).to_string())
+   let dir=private_dir()?;
+   let bytes=|name:&str|fs::symlink_metadata(dir.join(name)).ok().filter(|m|m.is_file()&&m.uid()==unsafe{libc::geteuid()}).map(|m|m.len()).unwrap_or(0);
+   let page_size:i64=db.query_row("PRAGMA page_size",[],|r|r.get(0))?;
+   let free_pages:i64=db.query_row("PRAGMA freelist_count",[],|r|r.get(0))?;
+   Ok(serde_json::json!({"records":counts,"database_bytes":bytes("agent-v.sqlite3"),"wal_bytes":bytes("agent-v.sqlite3-wal"),"shm_bytes":bytes("agent-v.sqlite3-shm"),"reusable_page_bytes":page_size.saturating_mul(free_pages),"retention_days":setting(&db,"retention_days")?}).to_string())
   }
   ["--backup-list"]=>backup_list(),
   ["--backup-check",name]=>check_backup(name),

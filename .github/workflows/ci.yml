@@ -108,6 +108,10 @@ jobs:
         run: python3 scripts/test-local-service.py
       - name: Policy and offline AI integration test
         run: python3 scripts/test-policy-local.py
+      - name: Data recovery and export acceptance test
+        run: python3 scripts/test-data-recovery.py
+      - name: Local service benchmark and bounded workload
+        run: python3 scripts/benchmark-local-service.py --idle-seconds 6
       - name: Release build
         if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed
         env:
