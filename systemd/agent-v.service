@@ -9,6 +9,9 @@ EnvironmentFile=%h/.config/agent-v/telegram.env
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+TimeoutStopSec=15
 UMask=0077
 
 [Install]

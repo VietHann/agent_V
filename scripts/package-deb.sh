@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+test -n "$version"
+test -x target/release/agent-v
+mkdir -p dist
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT HUP INT TERM
+mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/lib/systemd/user" "$stage/usr/share/doc/agent-v" "$stage/usr/share/agent-v"
+cat > "$stage/DEBIAN/control" <<EOF
+Package: agent-v
+Version: $version
+Architecture: amd64
+Maintainer: Agent V contributors
+Depends: libc6 (>= 2.39), ca-certificates
+Section: utils
+Priority: optional
+Description: Personal Ubuntu health assistant
+ Lightweight read-only Telegram health dashboard with optional GPT classification.
+EOF
+install -m755 target/release/agent-v "$stage/usr/bin/agent-v"
+sed 's|ExecStart=%h/.local/bin/agent-v|ExecStart=/usr/bin/agent-v|' systemd/agent-v.service > "$stage/usr/lib/systemd/user/agent-v.service"
+install -m644 config/telegram.env.example "$stage/usr/share/agent-v/telegram.env.example"
+install -m644 README.md "$stage/usr/share/doc/agent-v/README.md"
+dpkg-deb --root-owner-group --build "$stage" "dist/agent-v_${version}_amd64.deb"

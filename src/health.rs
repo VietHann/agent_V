@@ -19,6 +19,18 @@ pub fn memory() -> String {
         used as f64 / 1048576.0, total as f64 / 1048576.0, used as f64 * 100.0 / total as f64)
 }
 
+pub fn swap() -> String {
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else { return "Swap: không khả dụng".into() };
+    let (Some(total), Some(free)) = (mem_field(&text,"SwapTotal"),mem_field(&text,"SwapFree")) else {
+        return "Swap: không khả dụng".into()
+    };
+    if free > total { return "Swap: không khả dụng".into(); }
+    if total == 0 { return "Swap: không được cấu hình".into(); }
+    format!("Swap: {:.2}/{:.2} GiB ({:.1}%)",
+        (total-free) as f64 / 1048576.0,total as f64 / 1048576.0,
+        (total-free) as f64 * 100.0 / total as f64)
+}
+
 fn cpu_ticks(text: &str) -> Option<(u64,u64)> {
     let mut line = text.lines().next()?.split_whitespace();
     if line.next()? != "cpu" { return None; }
@@ -127,7 +139,7 @@ pub fn load() -> String {
 }
 
 pub async fn status() -> String {
-    format!("Laptop — tổng quan\n{}\n{}\n{}\n{}\n{}\n{}", cpu().await,memory(),battery(),temperature(),load(),uptime())
+    format!("Laptop — tổng quan\n{}\n{}\n{}\n{}\n{}\n{}\n{}", cpu().await,memory(),swap(),battery(),temperature(),load(),uptime())
 }
 
 #[cfg(test)]

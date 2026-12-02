@@ -17,3 +17,5 @@ sha256sum -c SHA256SUMS && tar -xzf agent-v-linux-x86_64.tar.gz
 cd agent-v-linux-x86_64
 sh scripts/install.sh --prebuilt
 ```
+
+Gói Debian amd64 được tạo bằng scripts/package-deb.sh, kiểm tra metadata và nội dung bằng dpkg-deb. CI không thực hiện đăng nhập, không khởi động daemon và không sử dụng secrets. Kiểm tra checksum khi tải artifact.

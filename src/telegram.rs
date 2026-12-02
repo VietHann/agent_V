@@ -69,8 +69,34 @@ impl Bot {
         self.call("getUpdates",payload).await
     }
 
-    pub async fn send(&self, owner: i64, text: &str) -> Result<(),()> {
-        let _: Value = self.call("sendMessage",json!({"chat_id":owner,"text":text})).await?;
+    pub async fn send(&self, owner: i64, text: &str, show_menu: bool) -> Result<(),()> {
+        let mut payload = json!({"chat_id":owner,"text":text});
+        if show_menu {
+            payload["reply_markup"] = menu();
+        }
+        let _: Value = self.call("sendMessage",payload).await?;
         Ok(())
+    }
+}
+
+fn menu() -> Value {
+    json!({
+        "keyboard":[["/status","/cpu","/ram"],["/battery","/temp","/swap"],["/load","/uptime","/help"]],
+        "resize_keyboard":true,
+        "is_persistent":true,
+        "input_field_placeholder":"Chọn mục hoặc nhắn tiếng Việt"
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn menu_contains_only_read_only_intents() {
+        for row in menu()["keyboard"].as_array().unwrap() {
+            for button in row.as_array().unwrap() {
+                assert_ne!(crate::intent::parse(button.as_str().unwrap()),crate::intent::Intent::Unknown);
+            }
+        }
     }
 }

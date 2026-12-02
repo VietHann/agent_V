@@ -38,6 +38,7 @@ async fn reply(text: &str, last_ai: &mut Option<std::time::Instant>) -> String {
         Intent::Uptime => health::uptime(),
         Intent::Temperature => health::temperature(),
         Intent::Load => health::load(),
+        Intent::Swap => health::swap(),
         Intent::Unknown => "Chưa hỗ trợ yêu cầu này. Dùng /help để xem chức năng.".into(),
     }
 }
@@ -65,7 +66,7 @@ async fn run(bot: Bot, owner: i64) {
                     let Some(text) = message.text else { continue };
                     if text.len() > 2048 { continue; }
                     let response = reply(&text, &mut last_ai).await;
-                    if bot.send(owner, &response).await.is_err() {
+                    if bot.send(owner, &response, intent::parse(&text) == Intent::Help).await.is_err() {
                         eprintln!("Không gửi được phản hồi Telegram.");
                     }
                 }
@@ -87,6 +88,10 @@ async fn main() -> std::process::ExitCode {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => { eprintln!("{e}"); std::process::ExitCode::FAILURE }
         };
+    }
+    if arg.as_deref() == Some("--version") {
+        println!("agent-v {}", env!("CARGO_PKG_VERSION"));
+        return std::process::ExitCode::SUCCESS;
     }
     if arg.as_deref() == Some("--status") {
         println!("{}", health::status().await);

@@ -1,13 +1,13 @@
 # Agent V
 
-Trợ lý Telegram cá nhân cho Ubuntu, ưu tiên Rust nhẹ, tiếng Việt và bảo mật. **v0.1: nền tảng giám sát chỉ đọc**, chưa phải công cụ điều khiển desktop hoàn chỉnh.
+Trợ lý Telegram cá nhân cho Ubuntu, ưu tiên Rust nhẹ, tiếng Việt và bảo mật. **v0.2: trợ lý giám sát chỉ đọc với GPT tùy chọn**, chưa phải công cụ điều khiển desktop hoàn chỉnh.
 
 ## Hiện có trong mã nguồn
 
 - Telegram HTTPS long polling; không cần VPS, webhook hoặc inbound port.
 - Chỉ nhận tin nhắn trực tiếp từ Telegram ID được cấu hình; bỏ qua tin chuyển tiếp, nhóm, bot khác và tin cũ hơn 180 giây.
-- CPU, RAM, pin, nhiệt độ CPU, load average và uptime qua procfs/sysfs; không gửi danh sách process, file cá nhân hoặc màn hình.
-- Lệnh tiếng Việt theo danh sách cố định; yêu cầu ngoài danh sách không thực thi.
+- CPU, RAM, swap, pin, nhiệt độ CPU, load average và uptime qua procfs/sysfs; không gửi danh sách process, file cá nhân hoặc màn hình.
+- Lệnh tiếng Việt theo danh sách cố định; menu nút Telegram tại /start hoặc /help. GPT tùy chọn chỉ phân loại yêu cầu chỉ đọc.
 - Systemd user service tự khởi động sau đăng nhập khi được bật, tự phục hồi lỗi và mất mạng.
 - Unit tests cho phân loại, xác thực và bộ đếm Linux.
 
@@ -46,6 +46,7 @@ Không đưa token lên GitHub, Telegram chat hoặc nhật ký. Không dùng bo
 | /uptime | Thời gian hoạt động |
 | /temp | Nhiệt độ CPU |
 | /load | Load average |
+| /swap | Bộ nhớ swap |
 
 Ví dụ: "kiểm tra máy", "máy còn bao nhiêu pin?", "kiểm tra ram".
 
@@ -64,7 +65,7 @@ Service hoạt động trong khi máy thức và có mạng, kể cả khi khóa
 
 Có mã triển khai đăng nhập GPT và phân loại ý định chỉ đọc (chưa xác minh đăng nhập thật). Chưa có screenshot, tích hợp AGY/Codex, file manager hoặc thao tác ghi. Xem [nghiên cứu](docs/RESEARCH.md) và [kế hoạch](docs/ROADMAP.md).
 
-Chưa có kết quả build/benchmark trên Ubuntu thực tế. Các mục tiêu idle CPU gần 0% và RAM dưới 30 MB là mục tiêu, không phải số đo.
+CI đã build thành công commit a38dc25 trên Ubuntu 24.04; bản mới cần vượt qua CI riêng. Chưa benchmark trên laptop thực tế. Các mục tiêu idle CPU gần 0% và RAM dưới 30 MB là mục tiêu, không phải số đo.
 
 ## Kết nối ChatGPT (thử nghiệm)
 
@@ -78,3 +79,7 @@ systemctl --user stop agent-v.service
 ```
 
 Chọn slug từ model catalog, đặt AGENT_V_GPT_MODEL và AGENT_V_GPT=1 trong telegram.env, sau đó khởi động lại service. Chỉ các tin nhắn không phải slash command và không khớp router nội bộ được gửi đến GPT. Không gửi thông tin bí mật trong yêu cầu. GPT chỉ phân loại một trong các chỉ số sức khỏe hệ thống; không có quyền chạy code. Tắt bằng AGENT_V_GPT=0. Có thể thu hồi bằng --gpt-logout (dừng service trước). Tài khoản và usage được quản lý tại ChatGPT Settings → Usage. Phiên được giữ cục bộ với quyền 0600. Mã OAuth này cần kiểm thử với tài khoản đủ điều kiện; không cam kết tương thích tất cả tài khoản/workspace.
+
+## Gói Debian (.deb)
+
+Artifact CI cũng chứa gói amd64 cho Ubuntu 24.04. Sau khi xác minh nguồn và checksum, có thể cài bằng trình quản lý gói Ubuntu. Gói chỉ cài binary, unit user và config mẫu; không tự đăng nhập, không bật service và không yêu cầu daemon chạy root. Tạo ~/.config/agent-v với quyền 0700, chép mẫu từ /usr/share/agent-v/telegram.env.example với quyền 0600 và cấu hình tại máy. Sau đó daemon-reload và enable user service. Nếu đã cài bằng script, gỡ bản cũ trước để tránh unit và binary bị trùng.
