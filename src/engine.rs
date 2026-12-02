@@ -1,7 +1,7 @@
 //! Closed, read-only tool registry. No dynamic execution, paths or shell input.
 use crate::{health, intent::{self,Intent}};
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs, io::Write, os::unix::fs::{PermissionsExt,DirBuilderExt,OpenOptionsExt}, path::{Path,PathBuf}, time::Duration};
+use std::{collections::BTreeMap, fs, io::Write, os::unix::fs::{PermissionsExt,DirBuilderExt,OpenOptionsExt}, path::{Path,PathBuf}, time::{Duration,Instant}};
 
 const TOOLS: &[(&str,Intent,&str)] = &[
     ("STATUS",Intent::Status,"system"), ("CPU",Intent::Cpu,"system"),
@@ -48,21 +48,38 @@ fn quality(text:&str)->Quality{
     match (good,bad){(0,_)=>Quality::Unavailable,(_,0)=>Quality::Available,_=>Quality::Partial}
 }
 pub struct ToolResult{pub tool:Intent,pub text:String,pub quality:Quality,pub retried:bool}
+fn valid_plan(items:&[Intent])->bool{
+    !items.is_empty()&&items.len()<=3&&!items.contains(&Intent::Unknown)
+        && !items.iter().enumerate().any(|(i,item)|items[..i].contains(item))
+        && (items.len()==1||(!items.contains(&Intent::Help)&&!items.contains(&Intent::Status)))
+}
+async fn bounded_read(tool:Intent)->String{
+    tokio::time::timeout(Duration::from_secs(2),execute_one(tool)).await.unwrap_or_else(|_|format!("{}: không khả dụng (hết thời gian)",name(tool)))
+}
 pub async fn collect(items:&[Intent])->Vec<ToolResult>{
-    if items.is_empty()||items.len()>3||items.contains(&Intent::Unknown){return Vec::new();}
+    if !valid_plan(items){return Vec::new();}
     let mut out=Vec::new();
     for &tool in items{
-        let mut text=execute_one(tool).await;
+        let mut text=bounded_read(tool).await;
         let mut state=quality(&text);
         let mut retried=false;
         if state==Quality::Unavailable && tool!=Intent::Help{
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let next=execute_one(tool).await;
+            let next=bounded_read(tool).await;
             state=quality(&next);text=next;retried=true;
         }
         out.push(ToolResult{tool,text,quality:state,retried});
     }
     out
+}
+pub async fn local_read(text:&str)->Result<String,&'static str>{
+    if text.len()>2048{return Err("Yêu cầu quá dài");}
+    let items=intent::local_plan(text);
+    if !valid_plan(&items)||items.contains(&Intent::Help)||!crate::store::permitted(&items){return Err("Kế hoạch không hợp lệ hoặc công cụ bị tắt");}
+    let started=Instant::now();
+    let results=tokio::time::timeout(Duration::from_secs(15),collect(&items)).await.map_err(|_|"Hết thời gian đọc chỉ số")?;
+    let rows=results.iter().map(|r|serde_json::json!({"tool":name(r.tool),"quality":match r.quality{Quality::Available=>"available",Quality::Partial=>"partial",Quality::Unavailable=>"unavailable"},"retried":r.retried,"text":r.text})).collect::<Vec<_>>();
+    Ok(serde_json::json!({"elapsed_ms":started.elapsed().as_millis() as u64,"results":rows,"summary":format_results(&results,true)}).to_string())
 }
 pub fn format_results(results:&[ToolResult],detailed:bool)->String{
     if results.is_empty(){return "Yêu cầu không được hỗ trợ.".into();}
@@ -161,6 +178,13 @@ mod tests{
         let result=ToolResult{tool:Intent::Battery,text:"Pin: không khả dụng".into(),quality:Quality::Unavailable,retried:true};
         let formatted=format_results(&[result],true);
         assert!(formatted.contains("0/1 đầy đủ"));assert!(formatted.contains("đã thử lại"));
+    }
+    #[test] fn typed_plan_validation(){
+        assert!(valid_plan(&[Intent::Cpu,Intent::Memory]));
+        assert!(!valid_plan(&[Intent::Cpu,Intent::Cpu]));
+        assert!(!valid_plan(&[Intent::Status,Intent::Cpu]));
+        assert!(!valid_plan(&[Intent::Help,Intent::Battery]));
+        assert!(!valid_plan(&[Intent::Unknown]));
     }
     #[test] fn closed_plans(){
         assert_eq!(plan("CPU,RAM"),vec![Intent::Cpu,Intent::Memory]);

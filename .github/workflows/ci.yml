@@ -89,6 +89,12 @@ jobs:
           target/debug/agent-v --integration-info
           target/debug/agent-v --data-backup
           target/debug/agent-v --data-export
+          target/debug/agent-v --data-inventory
+          target/debug/agent-v --backup-list
+          backup="$(find "$HOME/.local/state/agent-v" -maxdepth 1 -name 'backup-*.sqlite3' -printf '%f\n' | head -n 1)"
+          test -n "$backup"
+          target/debug/agent-v --backup-check "$backup"
+          target/debug/agent-v --read-local "check cpu and ram"
           target/debug/agent-v --data-check
       - name: Release build
         if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.reviewed

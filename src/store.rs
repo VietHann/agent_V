@@ -15,6 +15,7 @@ CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state,due,priority);
 CREATE TABLE IF NOT EXISTS job_control(id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, paused INTEGER NOT NULL DEFAULT 0, parent TEXT, progress INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS imported_history(id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY, plan TEXT NOT NULL, interval_seconds INTEGER NOT NULL, next_due INTEGER NOT NULL, priority INTEGER NOT NULL, max_attempts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS paused_schedules(id TEXT PRIMARY KEY REFERENCES schedules(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS policy(tool TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, plan TEXT NOT NULL, delivered INTEGER NOT NULL);
@@ -100,10 +101,10 @@ fn enqueue(db:&mut Connection,plan:&str,delay:i64,priority:i64,max_attempts:i64)
  tx.commit()?;Ok(id)
 }
 #[derive(Serialize)]
-struct Schedule{id:String,plan:String,interval_seconds:i64,next_due:i64,priority:i64,max_attempts:i64}
+struct Schedule{id:String,plan:String,interval_seconds:i64,next_due:i64,priority:i64,max_attempts:i64,paused:bool}
 fn schedules(db:&Connection)->Result<Vec<Schedule>>{
- let mut q=db.prepare("SELECT id,plan,interval_seconds,next_due,priority,max_attempts FROM schedules ORDER BY next_due,id")?;
- let rows=q.query_map([],|r|Ok(Schedule{id:r.get(0)?,plan:r.get(1)?,interval_seconds:r.get(2)?,next_due:r.get(3)?,priority:r.get(4)?,max_attempts:r.get(5)?}))?;
+ let mut q=db.prepare("SELECT s.id,s.plan,s.interval_seconds,s.next_due,s.priority,s.max_attempts,p.id IS NOT NULL FROM schedules s LEFT JOIN paused_schedules p ON p.id=s.id ORDER BY s.next_due,s.id")?;
+ let rows=q.query_map([],|r|Ok(Schedule{id:r.get(0)?,plan:r.get(1)?,interval_seconds:r.get(2)?,next_due:r.get(3)?,priority:r.get(4)?,max_attempts:r.get(5)?,paused:r.get(6)?}))?;
  Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 fn add_schedule(db:&mut Connection,plan:&str,interval:i64,priority:i64,attempts:i64)->Result<String>{
@@ -117,10 +118,19 @@ fn add_schedule(db:&mut Connection,plan:&str,interval:i64,priority:i64,attempts:
  tx.execute("INSERT INTO schedules VALUES(?1,?2,?3,?4,?5,?6)",params![id,encode(&items),interval,now()+interval,priority,attempts])?;
  tx.commit()?;Ok(id)
 }
+fn schedule_pause(db:&mut Connection,id:&str,pause:bool)->Result<()>{
+ let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+ let interval:i64=tx.query_row("SELECT interval_seconds FROM schedules WHERE id=?1",[id],|r|r.get(0))?;
+ if pause{tx.execute("INSERT OR IGNORE INTO paused_schedules VALUES(?1)",[id])?;}
+ else{let removed=tx.execute("DELETE FROM paused_schedules WHERE id=?1",[id])?;
+  if removed>0{tx.execute("UPDATE schedules SET next_due=?1 WHERE id=?2",params![now()+interval.clamp(60,2592000),id])?;}
+ }
+ tx.commit()?;Ok(())
+}
 fn tick_schedules(db:&mut Connection,t:i64)->Result<()>{
  let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let due=schedules(&tx)?;
- for schedule in due.into_iter().filter(|s|s.next_due<=t){
+ for schedule in due.into_iter().filter(|s|!s.paused&&s.next_due<=t){
   let items=engine::plan(&schedule.plan);
   let count:i64=tx.query_row("SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')",[],|r|r.get(0))?;
   if count<100 && !items.contains(&Intent::Help) && allowed(&tx,&items)?{
@@ -337,13 +347,47 @@ fn restore_history(db:&mut Connection,path:&Path)->Result<usize>{
  }
  prune(&tx)?;tx.commit()?;Ok(count)
 }
+fn backup_name(name:&str)->bool{
+ name.strip_prefix("backup-").and_then(|v|v.strip_suffix(".sqlite3")).is_some_and(|v|v.len()==36&&uuid::Uuid::parse_str(v).is_ok())
+}
+fn backup_file(name:&str)->Result<PathBuf>{
+ if !backup_name(name){return Err("Tên backup không hợp lệ".into());}
+ let p=private_dir()?.join(name);let m=fs::symlink_metadata(&p)?;
+ if !m.is_file()||m.permissions().mode()&0o077!=0||m.len()>32*1024*1024{return Err("Backup không hợp lệ".into());}Ok(p)
+}
+fn backup_list()->Result<String>{
+ let mut rows=Vec::new();
+ for entry in fs::read_dir(private_dir()?)?.take(4096).flatten(){
+  let name=entry.file_name().to_string_lossy().into_owned();
+  if !backup_name(&name){continue;}
+  let Ok(m)=fs::symlink_metadata(entry.path())else{continue;};
+  if m.is_file()&&m.permissions().mode()&0o077==0{
+   let modified=m.modified().ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|t|t.as_secs()).unwrap_or(0);
+   rows.push((modified,name,m.len()));
+  }
+ }
+ rows.sort_by(|a,b|b.0.cmp(&a.0));Ok(serde_json::to_string(&rows.into_iter().take(50).map(|(at,name,bytes)|serde_json::json!({"name":name,"bytes":bytes,"modified":at})).collect::<Vec<_>>())?)
+}
+fn check_backup(name:&str)->Result<String>{
+ let source=Connection::open_with_flags(backup_file(name)?,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+ source.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+ let check:String=source.query_row("PRAGMA quick_check(1)",[],|r|r.get(0))?;
+ let mut statement=source.prepare("PRAGMA foreign_key_check")?;
+ if check!="ok"||statement.exists([])?{return Err("Backup không vượt qua kiểm tra SQLite".into());}
+ let tables:i64=source.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('jobs','settings','observations')",[],|r|r.get(0))?;
+ if tables!=3{return Err("Không nhận diện được backup Agent V".into());}Ok("Backup: kiểm tra SQLite thành công; chưa khôi phục dữ liệu.".into())
+}
 fn export(db:&Connection,backup:bool)->Result<PathBuf>{
  let dir=private_dir()?;
  let path=dir.join(format!("{}-{}.{}",if backup{"backup"}else{"export"},uuid::Uuid::new_v4(),if backup{"sqlite3"}else{"json"}));
  let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path)?;
  let result=(||->Result<()>{
   if backup{drop(file);db.execute("VACUUM INTO ?1",[path.to_str().ok_or("Đường dẫn không hợp lệ")?])?;}
-  else{let data=serde_json::json!({"jobs":jobs(db,2100)?,"history_summary":history(db)?,"schedules":schedules(db)?});file.write_all(&serde_json::to_vec_pretty(&data)?)?;file.sync_all()?;}
+  else{
+   let mut q=db.prepare("SELECT at,plan,delivered FROM observations ORDER BY id DESC LIMIT 2000")?;
+   let metadata=q.query_map([],|r|Ok(serde_json::json!({"at":r.get::<_,i64>(0)?,"plan":r.get::<_,String>(1)?,"delivered":r.get::<_,i64>(2)?==1})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+   let data=serde_json::json!({"schema_version":1,"exported_at":now(),"jobs":jobs(db,2100)?,"history_summary":history(db)?,"observations":metadata,"schedules":schedules(db)?,"includes_conversation_text":false});file.write_all(&serde_json::to_vec_pretty(&data)?)?;file.sync_all()?;
+  }
   Ok(())
  })();
  if let Err(e)=result{let _=fs::remove_file(&path);return Err(e);}
@@ -394,11 +438,13 @@ pub fn command(args:&[String])->Result<String>{
   ["--task-add",plan,delay,priority,attempts]=>Ok(format!("Đã đưa vào hàng đợi: {}",enqueue(&mut db,plan,delay.parse()?,priority.parse()?,attempts.parse()?)?)),
   ["--task-cancel",id]=>{cancel(&db,id)?;Ok("Đã hủy; nếu đang đọc chỉ số, kết quả sẽ bị bỏ qua.".into())}
   ["--task-retry",id]=>{
-   let plan:String=db.query_row("SELECT plan FROM jobs WHERE id=?1 AND state='FAILED'",[id],|r|r.get(0))?;
-   Ok(format!("Đã tạo tác vụ retry: {}",enqueue(&mut db,&plan,0,5,2)?))
+   let (plan,priority,attempts):(String,i64,i64)=db.query_row("SELECT plan,priority,max_attempts FROM jobs WHERE id=?1 AND state='FAILED'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+   Ok(format!("Đã tạo tác vụ retry: {}",enqueue(&mut db,&plan,0,priority,attempts)?))
   }
-  ["--schedule-list"]=>{let rows=schedules(&db)?;Ok(if rows.is_empty(){"Chưa có lịch định kỳ".into()}else{rows.into_iter().map(|s|format!("{} | {} | mỗi {} giây | next {} | ưu tiên {}",s.id,s.plan,s.interval_seconds,s.next_due,s.priority)).collect::<Vec<_>>().join("\n")})}
+  ["--schedule-list"]=>{let rows=schedules(&db)?;Ok(if rows.is_empty(){"Chưa có lịch định kỳ".into()}else{rows.into_iter().map(|s|format!("{} | {} | mỗi {} giây | next {} | ưu tiên {} | {}",s.id,s.plan,s.interval_seconds,s.next_due,s.priority,if s.paused{"PAUSED"}else{"ACTIVE"})).collect::<Vec<_>>().join("\n")})}
   ["--schedule-add",plan,interval,priority,attempts]=>Ok(format!("Đã tạo lịch: {}",add_schedule(&mut db,plan,interval.parse()?,priority.parse()?,attempts.parse()?)?)),
+  ["--schedule-pause",id]=>{schedule_pause(&mut db,id,true)?;Ok("Đã tạm dừng lịch; tác vụ đã tạo không thay đổi.".into())}
+  ["--schedule-resume",id]=>{schedule_pause(&mut db,id,false)?;Ok("Đã tiếp tục lịch, không chạy bù.".into())}
   ["--schedule-remove",id]=>{if db.execute("DELETE FROM schedules WHERE id=?1",[id])?!=1{return Err("Không tìm thấy lịch".into());}Ok("Đã dừng lịch tương lai; tác vụ đã tạo vẫn nằm trong queue.".into())}
   ["--policy-json"]=>{
    let mut rows=Vec::new();
@@ -424,6 +470,15 @@ pub fn command(args:&[String])->Result<String>{
   ["--memory-clear"]=>{let tx=db.transaction()?;tx.execute("DELETE FROM observations",[])?;tx.execute("DELETE FROM conversation",[])?;tx.commit()?;Ok("Đã xóa lịch sử metadata và hội thoại".into())}
   ["--data-prune",days]=>{let days:i64=days.parse()?;if !(1..=365).contains(&days){return Err("Retention 1–365 ngày".into());}db.execute("UPDATE settings SET value=?1 WHERE key='retention_days'",[days])?;prune(&db)?;Ok("Đã cập nhật retention và dọn dữ liệu hết hạn".into())}
   ["--data-export"]=>Ok(format!("Đã xuất dữ liệu cục bộ: {}",export(&db,false)?.display())),
+  ["--data-inventory"]=>{
+   let mut counts=Vec::new();
+   for (label,sql) in [("jobs","SELECT count(*) FROM jobs"),("schedules","SELECT count(*) FROM schedules"),("metadata","SELECT count(*) FROM observations"),("conversations","SELECT count(*) FROM conversation"),("legacy","SELECT count(*) FROM imported_history")]{
+    let count:i64=db.query_row(sql,[],|r|r.get(0))?;counts.push(serde_json::json!({"kind":label,"count":count}));
+   }
+   Ok(serde_json::json!({"records":counts,"database_bytes":fs::metadata(private_dir()?.join("agent-v.sqlite3"))?.len(),"retention_days":setting(&db,"retention_days")?}).to_string())
+  }
+  ["--backup-list"]=>backup_list(),
+  ["--backup-check",name]=>check_backup(name),
   ["--data-check"]=>{
    let quick:String=db.query_row("PRAGMA quick_check(1)",[],|r|r.get(0))?;
    let mut stmt=db.prepare("PRAGMA foreign_key_check")?;
@@ -509,6 +564,17 @@ mod tests{
   assert_eq!(ids.len(),2);
   let first=claim(&mut c,now()).unwrap().unwrap();assert_eq!(first.id,ids[0]);assert!(claim(&mut c,now()).unwrap().is_none());
   complete(&c,&first,true,"ok",false).unwrap();assert_eq!(claim(&mut c,now()).unwrap().unwrap().id,ids[1]);
+ }
+ #[test]fn paused_schedule_does_not_enqueue(){
+  let mut c=db();let id=add_schedule(&mut c,"CPU",60,5,2).unwrap();
+  schedule_pause(&mut c,&id,true).unwrap();tick_schedules(&mut c,now()+3600).unwrap();
+  assert!(jobs(&c,20).unwrap().is_empty());assert!(schedules(&c).unwrap()[0].paused);
+  schedule_pause(&mut c,&id,false).unwrap();tick_schedules(&mut c,now()).unwrap();assert!(jobs(&c,20).unwrap().is_empty());
+  tick_schedules(&mut c,now()+61).unwrap();assert_eq!(jobs(&c,20).unwrap().len(),1);
+ }
+ #[test]fn backup_names_are_bounded(){
+  assert!(backup_name(&format!("backup-{}.sqlite3",uuid::Uuid::new_v4())));
+  assert!(!backup_name("../backup.sqlite3"));assert!(!backup_name("backup-other.sqlite3"));
  }
  #[test]fn delayed_jobs_not_claimed(){
   let mut c=db();enqueue(&mut c,"TEMP",100,1,1).unwrap();assert!(claim(&mut c,now()).unwrap().is_none());
