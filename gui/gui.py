@@ -97,6 +97,8 @@ class Dashboard(Gtk.Window):
         self.local_log = deque(maxlen=100)
         self.monitor_timer = None
         self.queue_timer = None
+        self.service_timer = None
+        self.service_poll_busy = False
         self.queue_poll_busy = False
         self.connect('destroy', self.shutdown_local)
 
@@ -183,7 +185,7 @@ class Dashboard(Gtk.Window):
         self.model_entry.set_placeholder_text("Model slug")
         ai.pack_start(self.model, False, False, 0)
         self.button(ai, "Lưu model và cấu hình GPT", self.save)
-        self.button(ai, "Trạng thái phiên GPT cục bộ", lambda: self.run([AGENT, "--gpt-status"], output=self.notice))
+        self.button(ai, "Trạng thái phiên GPT cục bộ", lambda: self.run([AGENT, "--gpt-status"], output=self.gpt_result))
         self.button(ai, "Đăng nhập ChatGPT", lambda: self.gpt_action("--gpt-login"))
         self.button(ai, "Lấy danh sách model", lambda: self.gpt_action("--gpt-models"))
         self.button(ai, "Kiểm tra GPT inference", lambda: self.gpt_action("--gpt-check"))
@@ -447,6 +449,8 @@ class Dashboard(Gtk.Window):
             GLib.source_remove(self.monitor_timer)
         if self.queue_timer is not None:
             GLib.source_remove(self.queue_timer)
+        if self.service_timer is not None:
+            GLib.source_remove(self.service_timer)
         if getattr(self, "app_monitor", None) is not None:
             self.app_monitor.disconnect_by_func(self.on_apps_changed)
 
@@ -748,6 +752,8 @@ class Dashboard(Gtk.Window):
             self.run([AGENT, "--about"], output=self.about_result)
         elif page == "tasks":
             self.refresh_queue()
+        elif page == "overview":
+            self.refresh_service()
 
     def scan_integrations(self):
         self.discover_apps()
@@ -840,7 +846,35 @@ class Dashboard(Gtk.Window):
             self.run([SYSTEMCTL, "--user", "try-restart", "agent-v.service"], done=self.refresh_service)
 
     def refresh_service(self):
-        self.run([SYSTEMCTL, "--user", "is-active", "agent-v.service"], output=self.service)
+        if self.closing or self.service_poll_busy:
+            return
+        self.service_poll_busy = True
+        def worker():
+            try:
+                result = subprocess.run([SYSTEMCTL, "--user", "show", "--property=ActiveState,SubState,UnitFileState", "agent-v.service"], capture_output=True, text=True, timeout=5)
+                fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+                states = {"active": "đang hoạt động", "inactive": "đã dừng", "failed": "lỗi", "activating": "đang khởi động", "deactivating": "đang dừng"}
+                unit = {"enabled": "bật", "disabled": "tắt", "static": "static", "masked": "masked"}
+                active = fields.get("ActiveState", "")
+                state = fields.get("UnitFileState", "")
+                message = ("Service: " + states.get(active, "không rõ") + " | Tự khởi động: " + unit.get(state, "không rõ")) if result.returncode == 0 else "Không đọc được trạng thái service."
+            except (OSError, subprocess.SubprocessError):
+                message = "Không đọc được trạng thái service."
+            GLib.idle_add(self.receive_service_status, message)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def receive_service_status(self, message):
+        self.service_poll_busy = False
+        if not self.closing:
+            self.service.set_text(message)
+        return False
+
+    def poll_service(self):
+        if self.closing:
+            return False
+        if self.metric_stack.get_visible_child_name() == "overview":
+            self.refresh_service()
+        return True
 
     def refresh_permissions(self):
         if self.busy:
@@ -974,5 +1008,7 @@ if __name__ == "__main__":
     else:
         window.monitor_timer = GLib.timeout_add_seconds(10, window.poll_task_events)
         window.queue_timer = GLib.timeout_add_seconds(5, window.poll_queue)
+        window.service_timer = GLib.timeout_add_seconds(15, window.poll_service)
+        GLib.idle_add(lambda: (window.poll_service(), False)[1])
         GLib.idle_add(lambda: (window.scan_integrations(), False)[1])
     Gtk.main()
